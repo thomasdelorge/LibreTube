@@ -1,0 +1,121 @@
+From 86953cdc2ba156000b51e5a74585a665b6e84a34 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 17 Dec 2026 19:50:29 +0100
+Subject: [PATCH] feat(feed): make max feed age configurable in settings
+
+Replace the hardcoded 30 day limit of the local feed with a list preference (30/60/90/180/365 days). Default stays 30 days.
+
+---
+ .../github/libretube/constants/PreferenceKeys.kt |  1 +
+ .../github/libretube/repo/LocalFeedRepository.kt |  8 ++++++--
+ app/src/main/res/values/array.xml                | 16 ++++++++++++++++
+ app/src/main/res/values/strings.xml              |  7 +++++++
+ app/src/main/res/xml/general_settings.xml        |  9 +++++++++
+ 5 files changed, 39 insertions(+), 2 deletions(-)
+
+diff --git a/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt b/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt
+index 861a03bc1..e9e28ea25 100644
+--- a/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt
++++ b/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt
+@@ -95,6 +95,7 @@ object PreferenceKeys {
+     const val HIDE_WATCHED_FROM_FEED = "hide_watched_from_feed"
+     const val SHOW_UPCOMING_IN_FEED = "show_upcoming_in_feed"
+     const val SELECTED_FEED_FILTERS = "filter_feed"
++    const val FEED_MAX_AGE_DAYS = "feed_max_age_days"
+     const val FEED_SORT_ORDER = "sort_oder_feed"
+     const val LAST_LOCAL_FEED_REFRESH_TIMESTAMP_MILLIS = "last_feed_refresh_timestamp_millis"
+ 
+diff --git a/app/src/main/java/com/github/libretube/repo/LocalFeedRepository.kt b/app/src/main/java/com/github/libretube/repo/LocalFeedRepository.kt
+index d800039f0..71a03dde0 100644
+--- a/app/src/main/java/com/github/libretube/repo/LocalFeedRepository.kt
++++ b/app/src/main/java/com/github/libretube/repo/LocalFeedRepository.kt
+@@ -53,7 +53,7 @@ class LocalFeedRepository : FeedRepository {
+         onProgressUpdate: (FeedProgress) -> Unit
+     ): List<StreamItem> {
+         val nowMillis = Instant.now().toEpochMilli()
+-        val minimumDateMillis = nowMillis - Duration.ofDays(MAX_FEED_AGE_DAYS).toMillis()
++        val minimumDateMillis = nowMillis - Duration.ofDays(maxFeedAgeDays()).toMillis()
+ 
+         val channelIdsToRefresh = when (refresh) {
+             is FeedRefresh.All -> {
+@@ -208,6 +208,10 @@ class LocalFeedRepository : FeedRepository {
+          */
+         val CHANNEL_BATCH_DELAY = (500L..1500L)
+ 
+-        private const val MAX_FEED_AGE_DAYS = 30L // 30 days
++        private const val DEFAULT_MAX_FEED_AGE_DAYS = 30L
++
++        private fun maxFeedAgeDays() = PreferenceHelper
++            .getString(PreferenceKeys.FEED_MAX_AGE_DAYS, DEFAULT_MAX_FEED_AGE_DAYS.toString())
++            .toLongOrNull() ?: DEFAULT_MAX_FEED_AGE_DAYS
+     }
+ }
+\ No newline at end of file
+diff --git a/app/src/main/res/values/array.xml b/app/src/main/res/values/array.xml
+index 20373f754..def2906a6 100644
+--- a/app/src/main/res/values/array.xml
++++ b/app/src/main/res/values/array.xml
+@@ -196,6 +196,22 @@
+         <item>alphabetic_reversed</item>
+     </string-array>
+ 
++    <string-array name="feedMaxAgeOptions">
++        <item>@string/feed_max_age_30</item>
++        <item>@string/feed_max_age_60</item>
++        <item>@string/feed_max_age_90</item>
++        <item>@string/feed_max_age_180</item>
++        <item>@string/feed_max_age_365</item>
++    </string-array>
++
++    <string-array name="feedMaxAgeValues">
++        <item>30</item>
++        <item>60</item>
++        <item>90</item>
++        <item>180</item>
++        <item>365</item>
++    </string-array>
++
+     <string-array name="dataSaverModeOptions">
+         <item>@string/disabled</item>
+         <item>@string/network_metered</item>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index a7eed60ff..133425c6d 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -287,6 +287,13 @@
+     <string name="renamePlaylist">Rename playlist</string>
+     <string name="wifi">Wi-Fi</string>
+     <string name="mobile_data">Mobile data</string>
++    <string name="feed_max_age">Maximum feed age</string>
++    <string name="feed_max_age_summary">Videos older than this are removed from the subscription feed. Only applies to local feed extraction.</string>
++    <string name="feed_max_age_30">30 days</string>
++    <string name="feed_max_age_60">60 days</string>
++    <string name="feed_max_age_90">90 days</string>
++    <string name="feed_max_age_180">180 days</string>
++    <string name="feed_max_age_365">1 year</string>
+     <string name="new_videos_badge">Indicator for new videos</string>
+     <string name="new_videos_badge_summary">Show a badge with the amount of new videos if there are some</string>
+     <string name="skip_segment">Skip segment</string>
+diff --git a/app/src/main/res/xml/general_settings.xml b/app/src/main/res/xml/general_settings.xml
+index 3bdf45fe7..d84ef8901 100644
+--- a/app/src/main/res/xml/general_settings.xml
++++ b/app/src/main/res/xml/general_settings.xml
+@@ -81,6 +81,15 @@
+             app:key="data_saver_mode_key"
+             app:title="@string/data_saver_mode" />
+ 
++        <ListPreference
++            android:defaultValue="30"
++            android:entries="@array/feedMaxAgeOptions"
++            android:entryValues="@array/feedMaxAgeValues"
++            android:icon="@drawable/ic_time_outlined"
++            android:summary="@string/feed_max_age_summary"
++            app:key="feed_max_age_days"
++            app:title="@string/feed_max_age" />
++
+         <SwitchPreferenceCompat
+             android:icon="@drawable/ic_badge"
+             android:summary="@string/new_videos_badge_summary"
+-- 
+2.47.3
+
