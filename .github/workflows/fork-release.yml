@@ -78,7 +78,7 @@ jobs:
       - name: Sign APK
         if: steps.check.outputs.skip != 'true'
         id: sign
-        uses: ilharp/sign-android-release@v2
+        uses: ilharp/sign-android-release@13dd52242698526f951aa8bb8696204f6fea702a # v2
         with:
           releaseDir: src/app/build/outputs/apk/release
           signingKey: ${{ secrets.ANDROID_RELEASE_SIGNING_KEY }}
