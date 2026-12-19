@@ -12,13 +12,19 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: fork/REVISION
+          path: rev0
+
       - name: Find latest upstream tag
         id: tag
         run: |
+          rev=$(cat rev0/fork/REVISION)
           up=$(git ls-remote --tags --refs https://github.com/libre-tube/LibreTube.git 'v*.*' \
             | sed 's#.*refs/tags/##' | sort -V | tail -n1)
           echo "upstream=$up" >> "$GITHUB_OUTPUT"
-          echo "release=$up-feedage" >> "$GITHUB_OUTPUT"
+          echo "release=$up-fork.$rev" >> "$GITHUB_OUTPUT"
 
       - name: Skip if already released
         id: check
@@ -47,6 +53,14 @@ jobs:
         run: |
           git config user.name fork-ci && git config user.email fork-ci@localhost
           git am ../fork/fork/*.patch # fails loudly on conflict: refresh the patch against the new tag
+
+      - name: Bump versionCode by fork revision
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          rev=$(cat fork/fork/REVISION)
+          f=src/app/build.gradle.kts
+          code=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' $f)
+          sed -i "s/versionCode = $code/versionCode = $((code + rev))/" $f
 
       - uses: actions/setup-java@v5
         if: steps.check.outputs.skip != 'true'
@@ -81,4 +95,4 @@ jobs:
           mv "${{ steps.sign.outputs.signedFile }}" app-release.apk
           gh release create "${{ steps.tag.outputs.release }}" app-release.apk -R "$GITHUB_REPOSITORY" \
             --title "${{ steps.tag.outputs.release }}" \
-            --notes "Upstream ${{ steps.tag.outputs.upstream }} + configurable feed age (fork/*.patch)."
+            --notes "Upstream ${{ steps.tag.outputs.upstream }} + fork patches (see fork/*.patch)."

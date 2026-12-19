@@ -1,0 +1,74 @@
+From 9a6f9dc3e89eebc93275d8ab17111c9a9d28d8bd Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 17 Dec 2026 22:58:21 +0100
+Subject: [PATCH] feat(feed): swipe left to mark a video as watched
+
+Swiping a video in the subscriptions feed marks it as watched, like the options sheet action. The item is removed when watched videos are hidden.
+
+---
+ .../ui/fragments/SubscriptionsFragment.kt     | 27 +++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/app/src/main/java/com/github/libretube/ui/fragments/SubscriptionsFragment.kt b/app/src/main/java/com/github/libretube/ui/fragments/SubscriptionsFragment.kt
+index d7ded9a94..e3b390163 100644
+--- a/app/src/main/java/com/github/libretube/ui/fragments/SubscriptionsFragment.kt
++++ b/app/src/main/java/com/github/libretube/ui/fragments/SubscriptionsFragment.kt
+@@ -19,7 +19,10 @@ import com.github.libretube.constants.PreferenceKeys
+ import com.github.libretube.databinding.FragmentSubscriptionsBinding
+ import com.github.libretube.db.DatabaseHelper
+ import com.github.libretube.db.DatabaseHolder
++import com.github.libretube.db.obj.WatchPosition
++import com.github.libretube.extensions.setActionListener
+ import com.github.libretube.extensions.toID
++import com.github.libretube.helpers.PlayerHelper
+ import com.github.libretube.helpers.NavigationHelper
+ import com.github.libretube.helpers.PreferenceHelper
+ import com.github.libretube.obj.SelectableOption
+@@ -35,6 +38,7 @@ import com.github.libretube.util.PlayingQueue
+ import com.google.android.material.chip.Chip
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
+ 
+ 
+ class SubscriptionsFragment : DynamicLayoutManagerFragment(R.layout.fragment_subscriptions) {
+@@ -84,6 +88,9 @@ class SubscriptionsFragment : DynamicLayoutManagerFragment(R.layout.fragment_sub
+         setupSortAndFilter()
+ 
+         binding.subFeed.adapter = feedAdapter
++        binding.subFeed.setActionListener(allowSwipe = true) { position ->
++            markAsWatched(position)
++        }
+ 
+         // Check if the AppBarLayout is fully expanded
+         binding.subscriptionsAppBar.addOnOffsetChangedListener { _, verticalOffset ->
+@@ -374,6 +381,26 @@ class SubscriptionsFragment : DynamicLayoutManagerFragment(R.layout.fragment_sub
+         binding.subFeed.layoutManager?.onRestoreInstanceState(viewModel.subFeedRecyclerViewState)
+     }
+ 
++    // swipe to mark as watched; same effect as "Mark as watched" in the video options sheet
++    private fun markAsWatched(position: Int) {
++        val item = feedAdapter.currentList.getOrNull(position)
++        val videoId = item?.url?.toID()
++        if (item == null || videoId == null || item.type == VideoCardsAdapter.CAUGHT_UP_STREAM_TYPE) {
++            feedAdapter.notifyItemChanged(position) // put the swiped view back
++            return
++        }
++        viewLifecycleOwner.lifecycleScope.launch {
++            withContext(Dispatchers.IO) {
++                DatabaseHolder.Database.watchPositionDao()
++                    .insert(WatchPosition(videoId, Long.MAX_VALUE))
++                if (PlayerHelper.watchHistoryEnabled) {
++                    DatabaseHelper.addToWatchHistory(item.toWatchHistoryItem(videoId))
++                }
++            }
++            if (hideWatched) removeItem(videoId) else feedAdapter.notifyItemChanged(position)
++        }
++    }
++
+     fun removeItem(videoId: String) {
+         feedAdapter.removeItemById(videoId)
+     }
+-- 
+2.47.3
+
