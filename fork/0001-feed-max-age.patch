@@ -1,6 +1,6 @@
-From 86953cdc2ba156000b51e5a74585a665b6e84a34 Mon Sep 17 00:00:00 2001
+From c456f6288532905b5758af8487f4ef34298038d7 Mon Sep 17 00:00:00 2001
 From: Thomas Delorge <contact@thomasdelorge.fr>
-Date: Thu, 17 Dec 2026 19:50:29 +0100
+Date: Thu, 17 Dec 2026 22:24:16 +0100
 Subject: [PATCH] feat(feed): make max feed age configurable in settings
 
 Replace the hardcoded 30 day limit of the local feed with a list preference (30/60/90/180/365 days). Default stays 30 days.
@@ -14,31 +14,31 @@ Replace the hardcoded 30 day limit of the local feed with a list preference (30/
  5 files changed, 39 insertions(+), 2 deletions(-)
 
 diff --git a/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt b/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt
-index 861a03bc1..e9e28ea25 100644
+index 63786a7ad..7f7e2700d 100644
 --- a/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt
 +++ b/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt
-@@ -95,6 +95,7 @@ object PreferenceKeys {
+@@ -100,6 +100,7 @@ object PreferenceKeys {
      const val HIDE_WATCHED_FROM_FEED = "hide_watched_from_feed"
      const val SHOW_UPCOMING_IN_FEED = "show_upcoming_in_feed"
      const val SELECTED_FEED_FILTERS = "filter_feed"
 +    const val FEED_MAX_AGE_DAYS = "feed_max_age_days"
      const val FEED_SORT_ORDER = "sort_oder_feed"
+     const val LOCAL_FEED_EXTRACTION = "local_feed_extraction"
      const val LAST_LOCAL_FEED_REFRESH_TIMESTAMP_MILLIS = "last_feed_refresh_timestamp_millis"
- 
 diff --git a/app/src/main/java/com/github/libretube/repo/LocalFeedRepository.kt b/app/src/main/java/com/github/libretube/repo/LocalFeedRepository.kt
-index d800039f0..71a03dde0 100644
+index 170eaf52a..c56063828 100644
 --- a/app/src/main/java/com/github/libretube/repo/LocalFeedRepository.kt
 +++ b/app/src/main/java/com/github/libretube/repo/LocalFeedRepository.kt
-@@ -53,7 +53,7 @@ class LocalFeedRepository : FeedRepository {
+@@ -50,7 +50,7 @@ class LocalFeedRepository : FeedRepository {
          onProgressUpdate: (FeedProgress) -> Unit
      ): List<StreamItem> {
          val nowMillis = Instant.now().toEpochMilli()
 -        val minimumDateMillis = nowMillis - Duration.ofDays(MAX_FEED_AGE_DAYS).toMillis()
 +        val minimumDateMillis = nowMillis - Duration.ofDays(maxFeedAgeDays()).toMillis()
  
-         val channelIdsToRefresh = when (refresh) {
-             is FeedRefresh.All -> {
-@@ -208,6 +208,10 @@ class LocalFeedRepository : FeedRepository {
+         val channelIds = SubscriptionHelper.getSubscriptionChannelIds()
+ 
+@@ -193,6 +193,10 @@ class LocalFeedRepository : FeedRepository {
           */
          val CHANNEL_BATCH_DELAY = (500L..1500L)
  
@@ -52,10 +52,10 @@ index d800039f0..71a03dde0 100644
  }
 \ No newline at end of file
 diff --git a/app/src/main/res/values/array.xml b/app/src/main/res/values/array.xml
-index 20373f754..def2906a6 100644
+index f8deb2b84..ba30ffdbf 100644
 --- a/app/src/main/res/values/array.xml
 +++ b/app/src/main/res/values/array.xml
-@@ -196,6 +196,22 @@
+@@ -221,6 +221,22 @@
          <item>alphabetic_reversed</item>
      </string-array>
  
@@ -79,10 +79,10 @@ index 20373f754..def2906a6 100644
          <item>@string/disabled</item>
          <item>@string/network_metered</item>
 diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index a7eed60ff..133425c6d 100644
+index 69f05d804..3ced1fd85 100644
 --- a/app/src/main/res/values/strings.xml
 +++ b/app/src/main/res/values/strings.xml
-@@ -287,6 +287,13 @@
+@@ -297,6 +297,13 @@
      <string name="renamePlaylist">Rename playlist</string>
      <string name="wifi">Wi-Fi</string>
      <string name="mobile_data">Mobile data</string>
@@ -97,10 +97,10 @@ index a7eed60ff..133425c6d 100644
      <string name="new_videos_badge_summary">Show a badge with the amount of new videos if there are some</string>
      <string name="skip_segment">Skip segment</string>
 diff --git a/app/src/main/res/xml/general_settings.xml b/app/src/main/res/xml/general_settings.xml
-index 3bdf45fe7..d84ef8901 100644
+index cfc0ba5e3..b7f9e23af 100644
 --- a/app/src/main/res/xml/general_settings.xml
 +++ b/app/src/main/res/xml/general_settings.xml
-@@ -81,6 +81,15 @@
+@@ -74,6 +74,15 @@
              app:key="data_saver_mode_key"
              app:title="@string/data_saver_mode" />
  
