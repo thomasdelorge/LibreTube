@@ -46,7 +46,7 @@ jobs:
         working-directory: src
         run: |
           git config user.name fork-ci && git config user.email fork-ci@localhost
-          git am --3way ../fork/fork/*.patch # fails loudly on conflict: rebase the patch by hand
+          git am ../fork/fork/*.patch # fails loudly on conflict: refresh the patch against the new tag
 
       - uses: actions/setup-java@v5
         if: steps.check.outputs.skip != 'true'
