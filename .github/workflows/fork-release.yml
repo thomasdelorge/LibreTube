@@ -23,6 +23,8 @@ jobs:
           rev=$(cat rev0/fork/REVISION)
           up=$(git ls-remote --tags --refs https://github.com/libre-tube/LibreTube.git 'v*.*' \
             | sed 's#.*refs/tags/##' | sort -V | tail -n1)
+          # the tag name comes from another repository and ends up in commands
+          [[ $up =~ ^v[0-9]+(\.[0-9]+)+$ ]] || { echo "Unexpected tag: $up"; exit 1; }
           echo "upstream=$up" >> "$GITHUB_OUTPUT"
           echo "release=$up-fork.$rev" >> "$GITHUB_OUTPUT"
 
@@ -30,8 +32,9 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.tag.outputs.release }}
         run: |
-          if gh release view "${{ steps.tag.outputs.release }}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -91,8 +94,11 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.tag.outputs.release }}
+          UPSTREAM: ${{ steps.tag.outputs.upstream }}
+          SIGNED_APK: ${{ steps.sign.outputs.signedFile }}
         run: |
-          mv "${{ steps.sign.outputs.signedFile }}" app-release.apk
-          gh release create "${{ steps.tag.outputs.release }}" app-release.apk -R "$GITHUB_REPOSITORY" \
-            --title "${{ steps.tag.outputs.release }}" \
-            --notes "Upstream ${{ steps.tag.outputs.upstream }} + fork patches (see fork/*.patch)."
+          mv "$SIGNED_APK" app-release.apk
+          gh release create "$RELEASE" app-release.apk -R "$GITHUB_REPOSITORY" \
+            --title "$RELEASE" \
+            --notes "Upstream $UPSTREAM + fork patches (see fork/*.patch)."
