@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 24 Dec 2026 00:35:32 +0100
+Subject: [PATCH] feat(player): summarize videos on the personal server
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../java/com/github/libretube/fork/Backend.kt | 27 +++++++-
+ .../github/libretube/fork/BackendSettings.kt  |  8 ++-
+ .../com/github/libretube/fork/NotesSheet.kt   | 59 +++++++++++++++++-
+ app/src/main/res/layout/fork_notes_sheet.xml  | 61 +++++++++++++++++++
+ app/src/main/res/values-fr/fork_strings.xml   | 10 ++-
+ app/src/main/res/values/fork_strings.xml      | 10 ++-
+ .../main/res/xml/import_export_settings.xml   |  6 ++
+ 7 files changed, 174 insertions(+), 7 deletions(-)
+
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index 9bf787839..8bbedbefc 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -42,7 +42,22 @@ data class TimedNote(val id: String, val position_s: Long, val text: String)
+ data class VideoState(
+     val rating: Int? = null,
+     val comment: String = "",
+-    val notes: List<TimedNote> = emptyList()
++    val notes: List<TimedNote> = emptyList(),
++    val summary: VideoSummary? = null
++)
++
++@Serializable
++data class TimedText(val start: Long, val text: String)
++
++@Serializable
++data class VideoSummary(val model: String, val summary: String, val points: List<TimedText>)
++
++@Serializable
++data class SummaryRequest(
++    val title: String?,
++    val channel: String?,
++    val duration_s: Long?,
++    val model: String
+ )
+ 
+ @Serializable
+@@ -85,6 +100,12 @@ interface BackendApi {
+ 
+     @DELETE("api/videos/{id}/notes/{note}")
+     suspend fun deleteNote(@Path("id") videoId: String, @Path("note") noteId: String)
++
++    @GET("api/videos/{id}/transcript")
++    suspend fun getTranscript(@Path("id") videoId: String): List<TimedText>
++
++    @POST("api/videos/{id}/summary")
++    suspend fun summarize(@Path("id") videoId: String, @Body request: SummaryRequest): VideoSummary
+ }
+ 
+ class BackendNotConfigured : IOException()
+@@ -96,6 +117,8 @@ class BackendNotConfigured : IOException()
+ object Backend : PreferenceDataStore() {
+     const val URL = "url"
+     const val TOKEN = "token"
++    const val MODEL = "summary_model"
++    const val DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+     const val LAST_BACKUP = "last_backup"
+     const val LAST_ERROR = "last_error"
+ 
+@@ -106,6 +129,8 @@ object Backend : PreferenceDataStore() {
+     private val baseUrl get() = parseUrl(prefs.getString(URL, "").orEmpty())
+     val isConfigured get() = baseUrl != null && !prefs.getString(TOKEN, "").isNullOrBlank()
+ 
++    val summaryModel get() = prefs.getString(MODEL, "").orEmpty().ifBlank { DEFAULT_MODEL }
++
+     /**
+      * @throws BackendNotConfigured if there is no valid address or no token
+      */
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSettings.kt b/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+index 53d04f242..968055b01 100644
+--- a/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
++++ b/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+@@ -21,6 +21,7 @@ import kotlinx.coroutines.withContext
+ fun PreferenceFragmentCompat.setupBackendSettings() {
+     val address = findPreference<EditTextPreference>("fork_backend_url") ?: return
+     val token = findPreference<EditTextPreference>("fork_backend_token") ?: return
++    val model = findPreference<EditTextPreference>("fork_summary_model") ?: return
+     val backupNow = findPreference<Preference>("fork_backup_now") ?: return
+ 
+     fun showStatus() {
+@@ -50,6 +51,9 @@ fun PreferenceFragmentCompat.setupBackendSettings() {
+         getString(if (it.text.isNullOrBlank()) R.string.fork_token_missing else R.string.fork_token_set)
+     }
+ 
++    model.bindToBackend(Backend.MODEL, Backend.DEFAULT_MODEL)
++    model.summaryProvider = Preference.SummaryProvider<EditTextPreference> { Backend.summaryModel }
++
+     showStatus()
+     // the values are saved after the change listeners, so listen to the storage instead
+     val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+@@ -83,9 +87,9 @@ fun PreferenceFragmentCompat.setupBackendSettings() {
+     }
+ }
+ 
+-fun EditTextPreference.bindToBackend(key: String) {
++fun EditTextPreference.bindToBackend(key: String, default: String = "") {
+     preferenceDataStore = Backend
+-    text = Backend.getString(key, "")
++    text = Backend.getString(key, "").orEmpty().ifBlank { default }
+     this.key = key
+     isPersistent = true
+ }
+diff --git a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+index 469f58b6e..8e803efcf 100644
+--- a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
++++ b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+@@ -47,7 +47,7 @@ interface PlaybackHost {
+ }
+ 
+ /**
+- * Rating, comment and timed notes of a video.
++ * Rating, comment, timed notes and summary of a video.
+  */
+ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     private var _binding: ForkNotesSheetBinding? = null
+@@ -80,7 +80,9 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         @Suppress("DEPRECATION")
+         dialog?.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+ 
+-        listOf(R.string.fork_review, R.string.fork_notes).forEach {
++        // the next video can start while the sheet is open
++        binding.title.text = video.title
++        listOf(R.string.fork_review, R.string.fork_notes, R.string.fork_summary).forEach {
+             binding.tabs.addTab(binding.tabs.newTab().setText(it))
+         }
+         binding.tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+@@ -96,6 +98,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+ 
+         setupReview()
+         setupNotes()
++        setupSummary()
+         load()
+     }
+ 
+@@ -104,6 +107,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         restoreNoteDraft()
+         showReview()
+         showNotes()
++        showSummary()
+         showPage()
+     }
+ 
+@@ -157,6 +161,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         val page = binding.tabs.selectedTabPosition.takeIf { state != null }
+         binding.reviewPage.isVisible = page == 0
+         binding.notesPage.isVisible = page == 1
++        binding.summaryPage.isVisible = page == 2
+     }
+ 
+     private fun setupReview() {
+@@ -287,6 +292,56 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+             .show()
+     }
+ 
++    private fun setupSummary() {
++        binding.summarize.setOnClickListener {
++            binding.summarize.isEnabled = false
++            binding.summaryHint.setText(R.string.fork_summary_running)
++            binding.summaryHint.isVisible = true
++            request {
++                try {
++                    // the server finishes the summary even if the sheet is closed
++                    val summary = Backend.api.summarize(
++                        videoId,
++                        SummaryRequest(video.title, video.uploaderName, video.duration, Backend.summaryModel)
++                    )
++                    state = state?.copy(summary = summary)
++                } finally {
++                    if (_binding != null) {
++                        binding.summarize.isEnabled = true
++                        showSummary()
++                    }
++                }
++            }
++        }
++        binding.showTranscript.setOnClickListener {
++            binding.showTranscript.isEnabled = false
++            request {
++                try {
++                    // shortcut: one view per 30 s of video, use a RecyclerView if very long videos lag
++                    val transcript = Backend.api.getTranscript(videoId)
++                    transcript.forEach { addTimedRow(binding.transcript, it.start, it.text) }
++                    binding.showTranscript.isVisible = false
++                } finally {
++                    _binding?.showTranscript?.isEnabled = true
++                }
++            }
++        }
++    }
++
++    private fun showSummary() {
++        val summary = state?.summary
++        binding.summaryText.isVisible = summary != null
++        binding.summaryText.text = summary?.summary
++        binding.summaryHint.text =
++            if (summary == null) getString(R.string.fork_summary_empty)
++            else getString(R.string.fork_summary_by, summary.model)
++        binding.summarize.setText(
++            if (summary == null) R.string.fork_summarize else R.string.fork_summarize_again
++        )
++        binding.points.removeAllViews()
++        summary?.points?.forEach { addTimedRow(binding.points, it.start, it.text) }
++    }
++
+     private fun addTimedRow(parent: ViewGroup, positionS: Long, text: String): ForkTimedRowBinding {
+         val row = ForkTimedRowBinding.inflate(layoutInflater, parent, true)
+         row.time.text = DateUtils.formatElapsedTime(positionS)
+diff --git a/app/src/main/res/layout/fork_notes_sheet.xml b/app/src/main/res/layout/fork_notes_sheet.xml
+index cba1ce3fe..b98dfac00 100644
+--- a/app/src/main/res/layout/fork_notes_sheet.xml
++++ b/app/src/main/res/layout/fork_notes_sheet.xml
+@@ -20,6 +20,16 @@
+                 android:layout_height="wrap_content"
+                 android:paddingVertical="8dp" />
+ 
++            <TextView
++                android:id="@+id/title"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:ellipsize="end"
++                android:maxLines="1"
++                android:paddingHorizontal="16dp"
++                android:textColor="?attr/colorOnSurface"
++                android:textStyle="bold" />
++
+             <com.google.android.material.tabs.TabLayout
+                 android:id="@+id/tabs"
+                 android:layout_width="match_parent"
+@@ -147,6 +157,57 @@
+                             android:layout_height="wrap_content"
+                             android:orientation="vertical" />
+                     </LinearLayout>
++
++                    <LinearLayout
++                        android:id="@+id/summary_page"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:orientation="vertical"
++                        android:visibility="gone">
++
++                        <TextView
++                            android:id="@+id/summary_text"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:lineSpacingMultiplier="1.15"
++                            android:paddingVertical="12dp"
++                            android:textColor="?attr/colorOnSurface"
++                            android:textIsSelectable="true"
++                            android:textSize="16sp" />
++
++                        <LinearLayout
++                            android:id="@+id/points"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:orientation="vertical" />
++
++                        <TextView
++                            android:id="@+id/summary_hint"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:accessibilityLiveRegion="polite"
++                            android:paddingVertical="8dp"
++                            android:textColor="?attr/colorOnSurfaceVariant" />
++
++                        <com.google.android.material.button.MaterialButton
++                            android:id="@+id/summarize"
++                            style="@style/Widget.Material3.Button.TonalButton"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content" />
++
++                        <com.google.android.material.button.MaterialButton
++                            android:id="@+id/show_transcript"
++                            style="@style/Widget.Material3.Button.TextButton"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:text="@string/fork_show_transcript" />
++
++                        <LinearLayout
++                            android:id="@+id/transcript"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:orientation="vertical" />
++                    </LinearLayout>
+                 </LinearLayout>
+             </androidx.core.widget.NestedScrollView>
+         </LinearLayout>
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index 93ee15b60..795dde7e0 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -18,7 +18,7 @@
+     <string name="fork_unreachable">Le serveur ne répond pas. Es-tu connecté au réseau de la maison ou au VPN ?</string>
+     <string name="fork_notes">Notes</string>
+     <string name="fork_review">Avis</string>
+-    <string name="fork_review_and_notes">Avis et notes</string>
++    <string name="fork_review_and_notes">Avis, notes et résumé</string>
+     <string name="fork_comment">Commentaire</string>
+     <string name="fork_saved">Enregistré</string>
+     <string name="fork_rating_description">%1$s, %2$d sur 5</string>
+@@ -28,4 +28,12 @@
+     <string name="fork_delete_note">Supprimer la note</string>
+     <string name="fork_notes_empty">Une note retient l\'instant de la vidéo où tu commences à écrire.</string>
+     <string name="fork_notes_not_playing">Lance la vidéo pour ajouter des notes.</string>
++    <string name="fork_summary">Résumé</string>
++    <string name="fork_summarize">Résumer la vidéo</string>
++    <string name="fork_summarize_again">Refaire le résumé</string>
++    <string name="fork_summary_empty">Ton serveur envoie le transcript de la vidéo au modèle choisi dans les réglages.</string>
++    <string name="fork_summary_running">Résumé en cours. Il peut prendre deux minutes, tu peux fermer ce panneau.</string>
++    <string name="fork_summary_by">Écrit par %1$s</string>
++    <string name="fork_show_transcript">Afficher le transcript</string>
++    <string name="fork_summary_model">Modèle de résumé</string>
+ </resources>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index 2b0894d15..c78dc3d02 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -18,7 +18,7 @@
+     <string name="fork_unreachable">The server can\'t be reached.</string>
+     <string name="fork_notes">Notes</string>
+     <string name="fork_review">Review</string>
+-    <string name="fork_review_and_notes">Review and notes</string>
++    <string name="fork_review_and_notes">Review, notes and summary</string>
+     <string name="fork_comment">Comment</string>
+     <string name="fork_saved">Saved</string>
+     <string name="fork_rating_description">%1$s, %2$d out of 5</string>
+@@ -28,4 +28,12 @@
+     <string name="fork_delete_note">Delete note</string>
+     <string name="fork_notes_empty">A note keeps the position of the video when you start writing.</string>
+     <string name="fork_notes_not_playing">Play the video to add notes.</string>
++    <string name="fork_summary">Summary</string>
++    <string name="fork_summarize">Summarize the video</string>
++    <string name="fork_summarize_again">Summarize again</string>
++    <string name="fork_summary_empty">Your server sends the transcript of the video to the model chosen in the settings.</string>
++    <string name="fork_summary_running">Summary in progress. It can take two minutes, and you can close this sheet.</string>
++    <string name="fork_summary_by">Written by %1$s</string>
++    <string name="fork_show_transcript">Show the transcript</string>
++    <string name="fork_summary_model">Summary model</string>
+ </resources>
+diff --git a/app/src/main/res/xml/import_export_settings.xml b/app/src/main/res/xml/import_export_settings.xml
+index ef6aea134..19000a9a2 100644
+--- a/app/src/main/res/xml/import_export_settings.xml
++++ b/app/src/main/res/xml/import_export_settings.xml
+@@ -68,6 +68,12 @@
+             app:persistent="false"
+             app:title="@string/fork_backend_token" />
+ 
++        <EditTextPreference
++            android:icon="@drawable/ic_text"
++            app:key="fork_summary_model"
++            app:persistent="false"
++            app:title="@string/fork_summary_model" />
++
+         <Preference
+             android:icon="@drawable/ic_upload"
+             app:key="fork_backup_now"
+-- 
+2.47.3
+

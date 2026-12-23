@@ -1,0 +1,808 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 24 Dec 2026 00:29:46 +0100
+Subject: [PATCH] feat(player): rate videos and write timed notes
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../java/com/github/libretube/fork/Backend.kt |  47 +++
+ .../com/github/libretube/fork/NotesSheet.kt   | 352 ++++++++++++++++++
+ .../libretube/ui/fragments/PlayerFragment.kt  |  17 +-
+ .../ui/sheets/VideoOptionsBottomSheet.kt      |   6 +-
+ .../main/res/layout-land/fragment_player.xml  |   6 +
+ app/src/main/res/layout/fork_notes_sheet.xml  | 154 ++++++++
+ app/src/main/res/layout/fork_timed_row.xml    |  37 ++
+ app/src/main/res/layout/fragment_player.xml   |   6 +
+ app/src/main/res/values-fr/fork_strings.xml   |  12 +
+ app/src/main/res/values/fork_strings.xml      |  12 +
+ 10 files changed, 647 insertions(+), 2 deletions(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+ create mode 100644 app/src/main/res/layout/fork_notes_sheet.xml
+ create mode 100644 app/src/main/res/layout/fork_timed_row.xml
+
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index a2846a3cc..9bf787839 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -15,8 +15,11 @@ import retrofit2.HttpException
+ import retrofit2.Retrofit
+ import retrofit2.create
+ import retrofit2.http.Body
++import retrofit2.http.DELETE
++import retrofit2.http.GET
+ import retrofit2.http.POST
+ import retrofit2.http.PUT
++import retrofit2.http.Path
+ import java.io.IOException
+ import java.util.concurrent.TimeUnit
+ 
+@@ -32,12 +35,56 @@ data class ViewUpload(
+     val max_position_ms: Long
+ )
+ 
++@Serializable
++data class TimedNote(val id: String, val position_s: Long, val text: String)
++
++@Serializable
++data class VideoState(
++    val rating: Int? = null,
++    val comment: String = "",
++    val notes: List<TimedNote> = emptyList()
++)
++
++@Serializable
++data class ReviewUpload(
++    val title: String?,
++    val channel: String?,
++    val duration_s: Long?,
++    val rating: Int?,
++    val comment: String
++)
++
++@Serializable
++data class NoteUpload(
++    val title: String?,
++    val channel: String?,
++    val duration_s: Long?,
++    val position_s: Long,
++    val text: String
++)
++
+ interface BackendApi {
+     @PUT("api/backups")
+     suspend fun uploadBackup(@Body backup: RequestBody)
+ 
+     @POST("api/views")
+     suspend fun uploadViews(@Body views: List<ViewUpload>)
++
++    @GET("api/videos/{id}")
++    suspend fun getVideo(@Path("id") videoId: String): VideoState
++
++    @PUT("api/videos/{id}/review")
++    suspend fun saveReview(@Path("id") videoId: String, @Body review: ReviewUpload)
++
++    @PUT("api/videos/{id}/notes/{note}")
++    suspend fun saveNote(
++        @Path("id") videoId: String,
++        @Path("note") noteId: String,
++        @Body note: NoteUpload
++    )
++
++    @DELETE("api/videos/{id}/notes/{note}")
++    suspend fun deleteNote(@Path("id") videoId: String, @Path("note") noteId: String)
+ }
+ 
+ class BackendNotConfigured : IOException()
+diff --git a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+new file mode 100644
+index 000000000..469f58b6e
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+@@ -0,0 +1,352 @@
++package com.github.libretube.fork
++
++import android.os.Bundle
++import android.text.format.DateUtils
++import android.view.View
++import android.view.ViewGroup
++import android.view.WindowManager
++import android.widget.LinearLayout
++import androidx.core.content.edit
++import androidx.core.os.bundleOf
++import androidx.core.view.isInvisible
++import androidx.core.view.isVisible
++import androidx.core.widget.doAfterTextChanged
++import androidx.fragment.app.activityViewModels
++import androidx.lifecycle.lifecycleScope
++import com.github.libretube.R
++import com.github.libretube.api.obj.StreamItem
++import com.github.libretube.constants.IntentData
++import com.github.libretube.databinding.ForkNotesSheetBinding
++import com.github.libretube.databinding.ForkTimedRowBinding
++import com.github.libretube.extensions.parcelable
++import com.github.libretube.extensions.toID
++import com.github.libretube.extensions.toastFromMainDispatcher
++import com.github.libretube.extensions.toastFromMainThread
++import com.github.libretube.helpers.NavigationHelper
++import com.github.libretube.parcelable.PlayerData
++import com.github.libretube.ui.models.CommonPlayerViewModel
++import com.github.libretube.ui.sheets.ExpandablePlayerSheet
++import com.google.android.material.button.MaterialButton
++import com.google.android.material.dialog.MaterialAlertDialogBuilder
++import com.google.android.material.tabs.TabLayout
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import java.util.UUID
++
++/**
++ * Implemented by the fragment that plays the video, if there is one.
++ */
++interface PlaybackHost {
++    val playingVideoId: String?
++    var playbackPositionMs: Long
++}
++
++/**
++ * Rating, comment and timed notes of a video.
++ */
++class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
++    private var _binding: ForkNotesSheetBinding? = null
++    private val binding get() = _binding!!
++    private val commonPlayerViewModel: CommonPlayerViewModel by activityViewModels()
++
++    private val video by lazy { requireArguments().parcelable<StreamItem>(IntentData.streamItem)!! }
++    private val videoId by lazy { video.url!!.toID() }
++    private val host get() = (parentFragment as? PlaybackHost)?.takeIf { it.playingVideoId == videoId }
++
++    private var state: VideoState? = null
++    private var runningRequests = 0
++
++    // the position is the one where the user started to write
++    private var notePositionS: Long? = null
++    private var noteId = UUID.randomUUID().toString()
++
++    override fun getSheetMaxHeightPx() =
++        if (parentFragment is PlaybackHost) commonPlayerViewModel.maxSheetHeightPx
++        else ViewGroup.LayoutParams.MATCH_PARENT
++
++    override fun getDragHandle() = binding.dragHandle
++    override fun getBottomSheet() = binding.standardBottomSheet
++
++    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
++        _binding = ForkNotesSheetBinding.bind(view)
++        super.onViewCreated(view, savedInstanceState)
++
++        // keep the field above the keyboard
++        @Suppress("DEPRECATION")
++        dialog?.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
++
++        listOf(R.string.fork_review, R.string.fork_notes).forEach {
++            binding.tabs.addTab(binding.tabs.newTab().setText(it))
++        }
++        binding.tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
++            override fun onTabSelected(tab: TabLayout.Tab) {
++                binding.scroll.scrollTo(0, 0)
++                showPage()
++            }
++
++            override fun onTabUnselected(tab: TabLayout.Tab) = Unit
++            override fun onTabReselected(tab: TabLayout.Tab) = Unit
++        })
++        binding.retry.setOnClickListener { load() }
++
++        setupReview()
++        setupNotes()
++        load()
++    }
++
++    private fun load() = request {
++        state = Backend.api.getVideo(videoId)
++        restoreNoteDraft()
++        showReview()
++        showNotes()
++        showPage()
++    }
++
++    /**
++     * Run [block] and explain its failure in the sheet, where the text of the user stays.
++     */
++    private fun request(block: suspend () -> Unit) {
++        showMessage(null)
++        runningRequests++
++        binding.progress.isInvisible = false
++        // the sheet may be gone when the request ends
++        val context = requireContext().applicationContext
++        viewLifecycleOwner.lifecycleScope.launch {
++            try {
++                block()
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                showMessage(withContext(Dispatchers.IO) { e.backendMessage(context) })
++            } finally {
++                runningRequests--
++                _binding?.progress?.isInvisible = runningRequests == 0
++            }
++        }
++    }
++
++    /**
++     * Finish [block] even if the sheet is closed meanwhile, and tell if it fails then.
++     */
++    private suspend fun write(block: suspend () -> Unit) {
++        val context = requireContext().applicationContext
++        val error = withContext(NonCancellable) {
++            val error = runCatching { block() }.exceptionOrNull()
++            if (error != null && _binding == null) {
++                context.toastFromMainDispatcher(withContext(Dispatchers.IO) { error.backendMessage(context) })
++            }
++            error
++        }
++        currentCoroutineContext().ensureActive()
++        if (error != null) throw error
++    }
++
++    private fun showMessage(text: String?) {
++        binding.message.text = text
++        binding.message.isVisible = text != null
++        binding.retry.isVisible = text != null && state == null
++        if (text != null) binding.scroll.scrollTo(0, 0)
++    }
++
++    private fun showPage() {
++        val page = binding.tabs.selectedTabPosition.takeIf { state != null }
++        binding.reviewPage.isVisible = page == 0
++        binding.notesPage.isVisible = page == 1
++    }
++
++    private fun setupReview() {
++        for ((index, emoji) in RATINGS.withIndex()) {
++            val button = MaterialButton(
++                requireContext(), null, com.google.android.material.R.attr.materialButtonOutlinedStyle
++            )
++            button.id = View.generateViewId()
++            button.text = emoji
++            button.textSize = 24f
++            button.contentDescription = getString(R.string.fork_rating_description, emoji, index + 1)
++            button.tag = index + 1
++            button.setPadding(0, button.paddingTop, 0, button.paddingBottom)
++            // a click, not a check: showing the stored rating must not save it again
++            button.setOnClickListener { saveReview() }
++            binding.rating.addView(
++                button,
++                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
++            )
++        }
++        binding.saveReview.setOnClickListener { saveReview() }
++    }
++
++    private val selectedRating
++        get() = binding.rating.findViewById<View>(binding.rating.checkedButtonId)?.tag as Int?
++
++    private fun showReview() {
++        val rating = state?.rating
++        binding.rating.clearChecked()
++        if (rating != null) binding.rating.check(binding.rating.getChildAt(rating - 1).id)
++        binding.comment.setText(readDraft(DRAFT_COMMENT) ?: state?.comment)
++    }
++
++    private fun saveReview() {
++        val rating = selectedRating
++        val comment = binding.comment.text?.toString().orEmpty().trim()
++        request {
++            write {
++                Backend.api.saveReview(
++                    videoId, ReviewUpload(video.title, video.uploaderName, video.duration, rating, comment)
++                )
++            }
++            state = state?.copy(rating = rating, comment = comment)
++            requireContext().toastFromMainThread(R.string.fork_saved)
++        }
++    }
++
++    private fun setupNotes() {
++        binding.note.doAfterTextChanged {
++            if (it.isNullOrBlank()) {
++                notePositionS = null
++            } else if (notePositionS == null) {
++                notePositionS = currentPositionS()
++            }
++            showNoteTime()
++        }
++        binding.addNote.setOnClickListener {
++            val text = binding.note.text?.toString().orEmpty().trim()
++            val position = notePositionS
++            if (text.isEmpty() || position == null) return@setOnClickListener
++
++            val note = TimedNote(noteId, position, text)
++            binding.addNote.isEnabled = false
++            request {
++                try {
++                    write {
++                        Backend.api.saveNote(
++                            videoId, note.id, NoteUpload(video.title, video.uploaderName, video.duration, position, text)
++                        )
++                        Backend.prefs.edit { remove("$DRAFT_NOTE$videoId") }
++                    }
++                } finally {
++                    _binding?.addNote?.isEnabled = true
++                }
++                // the same id is sent again after a failure, so that a note is never stored twice
++                noteId = UUID.randomUUID().toString()
++                binding.note.text = null
++                state = state?.let { s -> s.copy(notes = (s.notes + note).sortedBy { it.position_s }) }
++                showNotes()
++            }
++        }
++    }
++
++    private fun currentPositionS(): Long? = when {
++        parentFragment !is PlaybackHost -> null
++        // the player has moved on to the next video, so this one has ended
++        else -> host?.playbackPositionMs?.div(1000) ?: video.duration?.coerceAtLeast(0) ?: 0
++    }
++
++    private fun showNoteTime() {
++        val position = notePositionS
++        binding.noteLayout.hint =
++            if (position == null) getString(R.string.fork_new_note)
++            else getString(R.string.fork_new_note_at, DateUtils.formatElapsedTime(position))
++        binding.addNote.isEnabled = position != null
++    }
++
++    private fun showNotes() {
++        val notes = state?.notes.orEmpty()
++        val canAdd = parentFragment is PlaybackHost
++        val hasDraft = notePositionS != null
++        binding.noteLayout.isVisible = canAdd || hasDraft
++        binding.addNote.isVisible = canAdd || hasDraft
++        binding.notesHint.isVisible = !canAdd || notes.isEmpty()
++        binding.notesHint.setText(if (canAdd) R.string.fork_notes_empty else R.string.fork_notes_not_playing)
++        showNoteTime()
++
++        binding.notes.removeAllViews()
++        for (note in notes) {
++            val row = addTimedRow(binding.notes, note.position_s, note.text)
++            row.delete.isVisible = true
++            row.delete.setOnClickListener { confirmDelete(note) }
++        }
++    }
++
++    private fun confirmDelete(note: TimedNote) {
++        MaterialAlertDialogBuilder(requireContext())
++            .setTitle(R.string.fork_delete_note)
++            .setMessage(note.text)
++            .setNegativeButton(R.string.cancel, null)
++            .setPositiveButton(R.string.fork_delete_note) { _, _ ->
++                request {
++                    write { Backend.api.deleteNote(videoId, note.id) }
++                    state = state?.let { it.copy(notes = it.notes - note) }
++                    showNotes()
++                }
++            }
++            .show()
++    }
++
++    private fun addTimedRow(parent: ViewGroup, positionS: Long, text: String): ForkTimedRowBinding {
++        val row = ForkTimedRowBinding.inflate(layoutInflater, parent, true)
++        row.time.text = DateUtils.formatElapsedTime(positionS)
++        row.text.text = text
++        row.time.setOnClickListener { playAt(positionS) }
++        return row
++    }
++
++    private fun playAt(positionS: Long) {
++        val host = host
++        if (host != null) {
++            host.playbackPositionMs = positionS * 1000
++        } else {
++            NavigationHelper.navigateVideo(requireContext(), PlayerData(videoId, timestamp = positionS))
++            dismiss()
++        }
++    }
++
++    private fun readDraft(kind: String) = Backend.prefs.getString("$kind$videoId", null)
++
++    /**
++     * The id is part of the draft: if the note did reach the server, it is replaced and not doubled.
++     */
++    private fun restoreNoteDraft() {
++        val (id, position, text) = readDraft(DRAFT_NOTE)?.split(' ', limit = 3) ?: return
++        noteId = id
++        notePositionS = position.toLong()
++        binding.note.setText(text)
++    }
++
++    /**
++     * Text that was not sent is kept until the sheet of this video is opened again.
++     */
++    private fun writeDrafts() {
++        val state = state ?: return
++        val comment = binding.comment.text?.toString().orEmpty()
++        val note = binding.note.text?.toString().orEmpty()
++        Backend.prefs.edit {
++            putString("$DRAFT_COMMENT$videoId", comment.takeIf { it.trim() != state.comment })
++            putString("$DRAFT_NOTE$videoId", notePositionS?.let { "$noteId $it $note" })
++        }
++    }
++
++    override fun onStop() {
++        super.onStop()
++        if (_binding != null) writeDrafts()
++    }
++
++    override fun onDestroyView() {
++        super.onDestroyView()
++        _binding = null
++    }
++
++    companion object {
++        private val RATINGS = listOf("😡", "😕", "😐", "🙂", "🤩")
++        private const val DRAFT_COMMENT = "draft_comment_"
++        private const val DRAFT_NOTE = "draft_note_"
++
++        fun of(video: StreamItem) = NotesSheet().apply {
++            arguments = bundleOf(IntentData.streamItem to video)
++        }
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+index b77aa337d..ab154dbe4 100644
+--- a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
++++ b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+@@ -70,6 +70,8 @@ import com.github.libretube.extensions.serializableExtra
+ import com.github.libretube.extensions.toID
+ import com.github.libretube.extensions.togglePlayPauseState
+ import com.github.libretube.extensions.updateIfChanged
++import com.github.libretube.fork.NotesSheet
++import com.github.libretube.fork.PlaybackHost
+ import com.github.libretube.helpers.BackgroundHelper
+ import com.github.libretube.helpers.DownloadHelper
+ import com.github.libretube.helpers.ImageHelper
+@@ -118,7 +120,12 @@ import kotlin.math.absoluteValue
+ 
+ 
+ @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+-class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback {
++class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback, PlaybackHost {
++    override val playingVideoId get() = if (::videoId.isInitialized) videoId else null
++    override var playbackPositionMs
++        get() = if (::playerController.isInitialized) playerController.currentPosition else 0
++        set(value) = playerController.seekTo(value)
++
+     private var _binding: FragmentPlayerBinding? = null
+     val binding get() = _binding!!
+ 
+@@ -723,6 +730,14 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback
+             false
+         )
+ 
++        binding.relPlayerNotes.setOnClickListener {
++            if (!::streams.isInitialized) return@setOnClickListener
++
++            // set the max height to not cover the currently playing video
++            updateMaxSheetHeight()
++            NotesSheet.of(streams.toStreamItem(videoId)).show(childFragmentManager)
++        }
++
+         binding.relPlayerSave.setOnClickListener {
+             if (!::streams.isInitialized) return@setOnClickListener
+ 
+diff --git a/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt b/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
+index 0d1af6241..56a66fa75 100644
+--- a/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
++++ b/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
+@@ -14,6 +14,7 @@ import com.github.libretube.db.obj.WatchPosition
+ import com.github.libretube.enums.ShareObjectType
+ import com.github.libretube.extensions.parcelable
+ import com.github.libretube.extensions.toID
++import com.github.libretube.fork.NotesSheet
+ import com.github.libretube.helpers.DownloadHelper
+ import com.github.libretube.helpers.NavigationHelper
+ import com.github.libretube.fork.ForkDatabase
+@@ -53,7 +54,7 @@ class VideoOptionsBottomSheet : BaseBottomSheet() {
+             optionsList += getOptionsForNotActivePlayback(videoId)
+         }
+ 
+-        optionsList += listOf(R.string.addToPlaylist, R.string.download, R.string.share)
++        optionsList += listOf(R.string.fork_review_and_notes, R.string.addToPlaylist, R.string.download, R.string.share)
+         if (streamItem.isLive) optionsList.remove(R.string.download)
+ 
+         setSimpleItems(optionsList.map { getString(it) }) { which ->
+@@ -69,6 +70,9 @@ class VideoOptionsBottomSheet : BaseBottomSheet() {
+                         audioOnlyPlayerRequested = true
+                     )
+                 }
++                R.string.fork_review_and_notes -> {
++                    NotesSheet.of(streamItem).show(parentFragmentManager)
++                }
+                 // Add Video to Playlist Dialog
+                 R.string.addToPlaylist -> {
+                     AddToPlaylistDialog().apply {
+diff --git a/app/src/main/res/layout-land/fragment_player.xml b/app/src/main/res/layout-land/fragment_player.xml
+index 71d5aa680..bca2573b0 100644
+--- a/app/src/main/res/layout-land/fragment_player.xml
++++ b/app/src/main/res/layout-land/fragment_player.xml
+@@ -43,6 +43,12 @@
+                     android:orientation="horizontal"
+                     android:paddingHorizontal="2dp">
+ 
++                    <com.google.android.material.button.MaterialButton
++                        android:id="@+id/relPlayer_notes"
++                        style="@style/PlayerActionsButton"
++                        android:text="@string/fork_notes"
++                        app:icon="@drawable/ic_edit" />
++
+                     <com.google.android.material.button.MaterialButton
+                         android:id="@+id/relPlayer_share"
+                         style="@style/PlayerActionsButton"
+diff --git a/app/src/main/res/layout/fork_notes_sheet.xml b/app/src/main/res/layout/fork_notes_sheet.xml
+new file mode 100644
+index 000000000..cba1ce3fe
+--- /dev/null
++++ b/app/src/main/res/layout/fork_notes_sheet.xml
+@@ -0,0 +1,154 @@
++<?xml version="1.0" encoding="utf-8"?>
++<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:app="http://schemas.android.com/apk/res-auto"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent">
++
++    <FrameLayout
++        android:id="@+id/standard_bottom_sheet"
++        android:layout_width="match_parent"
++        android:layout_height="match_parent">
++
++        <LinearLayout
++            android:layout_width="match_parent"
++            android:layout_height="match_parent"
++            android:orientation="vertical">
++
++            <com.google.android.material.bottomsheet.BottomSheetDragHandleView
++                android:id="@+id/drag_handle"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:paddingVertical="8dp" />
++
++            <com.google.android.material.tabs.TabLayout
++                android:id="@+id/tabs"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:background="@android:color/transparent" />
++
++            <com.google.android.material.progressindicator.LinearProgressIndicator
++                android:id="@+id/progress"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:indeterminate="true"
++                android:visibility="invisible" />
++
++            <androidx.core.widget.NestedScrollView
++                android:id="@+id/scroll"
++                android:layout_width="match_parent"
++                android:layout_height="0dp"
++                android:layout_weight="1"
++                android:clipToPadding="false"
++                android:paddingHorizontal="16dp"
++                android:paddingBottom="16dp">
++
++                <LinearLayout
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:orientation="vertical">
++
++                    <TextView
++                        android:id="@+id/message"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:accessibilityLiveRegion="polite"
++                        android:paddingTop="12dp"
++                        android:textColor="?attr/colorError"
++                        android:visibility="gone" />
++
++                    <com.google.android.material.button.MaterialButton
++                        android:id="@+id/retry"
++                        style="@style/Widget.Material3.Button.TextButton"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:text="@string/retry"
++                        android:visibility="gone" />
++
++                    <LinearLayout
++                        android:id="@+id/review_page"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:orientation="vertical"
++                        android:visibility="gone">
++
++                        <com.google.android.material.button.MaterialButtonToggleGroup
++                            android:id="@+id/rating"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:layout_marginVertical="8dp"
++                            app:singleSelection="true" />
++
++                        <com.google.android.material.textfield.TextInputLayout
++                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:hint="@string/fork_comment">
++
++                            <com.google.android.material.textfield.TextInputEditText
++                                android:id="@+id/comment"
++                                android:layout_width="match_parent"
++                                android:layout_height="wrap_content"
++                                android:gravity="top"
++                                android:inputType="textMultiLine|textCapSentences"
++                                android:maxLength="10000"
++                                android:minLines="3" />
++                        </com.google.android.material.textfield.TextInputLayout>
++
++                        <com.google.android.material.button.MaterialButton
++                            android:id="@+id/save_review"
++                            android:layout_width="wrap_content"
++                            android:layout_height="wrap_content"
++                            android:layout_gravity="end"
++                            android:layout_marginTop="8dp"
++                            android:text="@string/save" />
++                    </LinearLayout>
++
++                    <LinearLayout
++                        android:id="@+id/notes_page"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:orientation="vertical"
++                        android:visibility="gone">
++
++                        <com.google.android.material.textfield.TextInputLayout
++                            android:id="@+id/note_layout"
++                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:layout_marginTop="8dp"
++                            android:hint="@string/fork_new_note">
++
++                            <com.google.android.material.textfield.TextInputEditText
++                                android:id="@+id/note"
++                                android:layout_width="match_parent"
++                                android:layout_height="wrap_content"
++                                android:inputType="textMultiLine|textCapSentences"
++                                android:maxLength="10000" />
++                        </com.google.android.material.textfield.TextInputLayout>
++
++                        <com.google.android.material.button.MaterialButton
++                            android:id="@+id/add_note"
++                            android:layout_width="wrap_content"
++                            android:layout_height="wrap_content"
++                            android:layout_gravity="end"
++                            android:layout_marginTop="8dp"
++                            android:text="@string/fork_add_note" />
++
++                        <TextView
++                            android:id="@+id/notes_hint"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:paddingVertical="8dp"
++                            android:textColor="?attr/colorOnSurfaceVariant" />
++
++                        <LinearLayout
++                            android:id="@+id/notes"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:orientation="vertical" />
++                    </LinearLayout>
++                </LinearLayout>
++            </androidx.core.widget.NestedScrollView>
++        </LinearLayout>
++    </FrameLayout>
++</FrameLayout>
+diff --git a/app/src/main/res/layout/fork_timed_row.xml b/app/src/main/res/layout/fork_timed_row.xml
+new file mode 100644
+index 000000000..1733e52ec
+--- /dev/null
++++ b/app/src/main/res/layout/fork_timed_row.xml
+@@ -0,0 +1,37 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:app="http://schemas.android.com/apk/res-auto"
++    android:layout_width="match_parent"
++    android:layout_height="wrap_content"
++    android:orientation="horizontal">
++
++    <com.google.android.material.button.MaterialButton
++        android:id="@+id/time"
++        style="@style/Widget.Material3.Button.TextButton"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
++        android:minWidth="72dp"
++        android:paddingHorizontal="4dp" />
++
++    <TextView
++        android:id="@+id/text"
++        android:layout_width="0dp"
++        android:layout_height="wrap_content"
++        android:layout_weight="1"
++        android:minHeight="48dp"
++        android:paddingStart="4dp"
++        android:paddingTop="14dp"
++        android:paddingEnd="4dp"
++        android:paddingBottom="8dp"
++        android:textColor="?attr/colorOnSurface"
++        android:textIsSelectable="true" />
++
++    <com.google.android.material.button.MaterialButton
++        android:id="@+id/delete"
++        style="@style/Widget.Material3.Button.IconButton"
++        android:layout_width="48dp"
++        android:layout_height="48dp"
++        android:contentDescription="@string/fork_delete_note"
++        android:visibility="gone"
++        app:icon="@drawable/ic_delete" />
++</LinearLayout>
+diff --git a/app/src/main/res/layout/fragment_player.xml b/app/src/main/res/layout/fragment_player.xml
+index 12461c9e5..835803e7d 100644
+--- a/app/src/main/res/layout/fragment_player.xml
++++ b/app/src/main/res/layout/fragment_player.xml
+@@ -43,6 +43,12 @@
+                     android:orientation="horizontal"
+                     android:paddingHorizontal="2dp">
+ 
++                    <com.google.android.material.button.MaterialButton
++                        android:id="@+id/relPlayer_notes"
++                        style="@style/PlayerActionsButton"
++                        android:text="@string/fork_notes"
++                        app:icon="@drawable/ic_edit" />
++
+                     <com.google.android.material.button.MaterialButton
+                         android:id="@+id/relPlayer_share"
+                         style="@style/PlayerActionsButton"
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index 94af99ab9..93ee15b60 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -16,4 +16,16 @@
+     <string name="fork_last_error">Dernier essai en échec : %1$s</string>
+     <string name="fork_not_configured">Renseigne l\'adresse et le jeton du serveur dans Réglages, Sauvegarde et restauration.</string>
+     <string name="fork_unreachable">Le serveur ne répond pas. Es-tu connecté au réseau de la maison ou au VPN ?</string>
++    <string name="fork_notes">Notes</string>
++    <string name="fork_review">Avis</string>
++    <string name="fork_review_and_notes">Avis et notes</string>
++    <string name="fork_comment">Commentaire</string>
++    <string name="fork_saved">Enregistré</string>
++    <string name="fork_rating_description">%1$s, %2$d sur 5</string>
++    <string name="fork_new_note">Nouvelle note</string>
++    <string name="fork_new_note_at">Note à %1$s</string>
++    <string name="fork_add_note">Ajouter la note</string>
++    <string name="fork_delete_note">Supprimer la note</string>
++    <string name="fork_notes_empty">Une note retient l\'instant de la vidéo où tu commences à écrire.</string>
++    <string name="fork_notes_not_playing">Lance la vidéo pour ajouter des notes.</string>
+ </resources>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index ebfff67b2..2b0894d15 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -16,4 +16,16 @@
+     <string name="fork_last_error">Last attempt failed: %1$s</string>
+     <string name="fork_not_configured">Set the address and token of your server in Settings, Backup and restore.</string>
+     <string name="fork_unreachable">The server can\'t be reached.</string>
++    <string name="fork_notes">Notes</string>
++    <string name="fork_review">Review</string>
++    <string name="fork_review_and_notes">Review and notes</string>
++    <string name="fork_comment">Comment</string>
++    <string name="fork_saved">Saved</string>
++    <string name="fork_rating_description">%1$s, %2$d out of 5</string>
++    <string name="fork_new_note">New note</string>
++    <string name="fork_new_note_at">Note at %1$s</string>
++    <string name="fork_add_note">Add note</string>
++    <string name="fork_delete_note">Delete note</string>
++    <string name="fork_notes_empty">A note keeps the position of the video when you start writing.</string>
++    <string name="fork_notes_not_playing">Play the video to add notes.</string>
+ </resources>
+-- 
+2.47.3
+

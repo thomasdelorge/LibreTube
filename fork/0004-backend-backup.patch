@@ -1,0 +1,599 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 24 Dec 2026 00:21:23 +0100
+Subject: [PATCH] feat(backup): send backups and watch sessions to a personal
+ server
+
+A daily backup and every watch session go to the server set in the backup settings. The token stays out of the backup file.
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ app/src/main/AndroidManifest.xml              |   2 +
+ .../java/com/github/libretube/LibreTubeApp.kt |   3 +
+ .../java/com/github/libretube/fork/Backend.kt | 111 ++++++++++++++++
+ .../github/libretube/fork/BackendSettings.kt  |  91 +++++++++++++
+ .../libretube/fork/BackendSyncWorker.kt       | 120 ++++++++++++++++++
+ .../services/AbstractPlayerService.kt         |   3 +
+ .../libretube/ui/dialogs/BackupDialog.kt      |  27 ++--
+ .../ui/preferences/BackupRestoreSettings.kt   |   3 +
+ app/src/main/res/values-fr/fork_strings.xml   |  13 ++
+ app/src/main/res/values/fork_strings.xml      |  13 ++
+ app/src/main/res/xml/fork_backup_rules.xml    |   5 +
+ .../res/xml/fork_data_extraction_rules.xml    |  10 ++
+ .../main/res/xml/import_export_settings.xml   |  21 +++
+ 13 files changed, 411 insertions(+), 11 deletions(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/Backend.kt
+ create mode 100644 app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+ create mode 100644 app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+ create mode 100644 app/src/main/res/xml/fork_backup_rules.xml
+ create mode 100644 app/src/main/res/xml/fork_data_extraction_rules.xml
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index eadfe2567..5d3565688 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -22,6 +22,8 @@
+     <application
+         android:name=".LibreTubeApp"
+         android:allowBackup="true"
++        android:dataExtractionRules="@xml/fork_data_extraction_rules"
++        android:fullBackupContent="@xml/fork_backup_rules"
+         android:banner="@mipmap/ic_launcher"
+         android:enableOnBackInvokedCallback="true"
+         android:hardwareAccelerated="true"
+diff --git a/app/src/main/java/com/github/libretube/LibreTubeApp.kt b/app/src/main/java/com/github/libretube/LibreTubeApp.kt
+index 4eedc5688..61b3b887e 100644
+--- a/app/src/main/java/com/github/libretube/LibreTubeApp.kt
++++ b/app/src/main/java/com/github/libretube/LibreTubeApp.kt
+@@ -4,6 +4,7 @@ import android.app.Application
+ import androidx.core.app.NotificationChannelCompat
+ import androidx.core.app.NotificationManagerCompat
+ import androidx.work.ExistingPeriodicWorkPolicy
++import com.github.libretube.fork.BackendSyncWorker
+ import com.github.libretube.helpers.ImageHelper
+ import com.github.libretube.helpers.NewPipeExtractorInstance
+ import com.github.libretube.helpers.NotificationHelper
+@@ -41,6 +42,8 @@ class LibreTubeApp : Application() {
+             existingPeriodicWorkPolicy = ExistingPeriodicWorkPolicy.KEEP
+         )
+ 
++        BackendSyncWorker.scheduleDaily(this)
++
+         /**
+          * Fetch the image proxy URL for local playlists and the watch history
+          */
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+new file mode 100644
+index 000000000..a2846a3cc
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -0,0 +1,111 @@
++package com.github.libretube.fork
++
++import android.content.Context
++import androidx.core.content.edit
++import androidx.preference.PreferenceDataStore
++import com.github.libretube.LibreTubeApp
++import com.github.libretube.R
++import com.github.libretube.api.JsonHelper
++import com.github.libretube.api.RetrofitInstance
++import kotlinx.serialization.Serializable
++import okhttp3.HttpUrl
++import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
++import okhttp3.RequestBody
++import retrofit2.HttpException
++import retrofit2.Retrofit
++import retrofit2.create
++import retrofit2.http.Body
++import retrofit2.http.POST
++import retrofit2.http.PUT
++import java.io.IOException
++import java.util.concurrent.TimeUnit
++
++@Serializable
++data class ViewUpload(
++    val id: String,
++    val video_id: String,
++    val title: String?,
++    val channel: String?,
++    val duration_s: Long?,
++    val started_at: Long,
++    val watched_ms: Long,
++    val max_position_ms: Long
++)
++
++interface BackendApi {
++    @PUT("api/backups")
++    suspend fun uploadBackup(@Body backup: RequestBody)
++
++    @POST("api/views")
++    suspend fun uploadViews(@Body views: List<ViewUpload>)
++}
++
++class BackendNotConfigured : IOException()
++
++/**
++ * The personal server. Its settings are kept out of the default preferences, because these are part
++ * of the backup file and the token must not be.
++ */
++object Backend : PreferenceDataStore() {
++    const val URL = "url"
++    const val TOKEN = "token"
++    const val LAST_BACKUP = "last_backup"
++    const val LAST_ERROR = "last_error"
++
++    val prefs by lazy {
++        LibreTubeApp.instance.getSharedPreferences("fork_backend", Context.MODE_PRIVATE)
++    }
++
++    private val baseUrl get() = parseUrl(prefs.getString(URL, "").orEmpty())
++    val isConfigured get() = baseUrl != null && !prefs.getString(TOKEN, "").isNullOrBlank()
++
++    /**
++     * @throws BackendNotConfigured if there is no valid address or no token
++     */
++    val api: BackendApi
++        get() {
++            val url = baseUrl
++            val token = prefs.getString(TOKEN, "").orEmpty().trim()
++            if (url == null || token.isEmpty()) throw BackendNotConfigured()
++
++            // a summary can take two minutes
++            val client = RetrofitInstance.httpClient.newBuilder()
++                .readTimeout(150, TimeUnit.SECONDS)
++                .addInterceptor {
++                    it.proceed(it.request().newBuilder().header("Authorization", "Bearer $token").build())
++                }
++                .build()
++            return Retrofit.Builder()
++                .baseUrl(url)
++                .client(client)
++                .addConverterFactory(RetrofitInstance.kotlinxConverterFactory)
++                .build()
++                .create()
++        }
++
++    fun parseUrl(input: String): HttpUrl? {
++        val address = input.trim().trimEnd('/')
++        if (address.isEmpty()) return null
++        return (if ("://" in address) "$address/" else "https://$address/").toHttpUrlOrNull()
++    }
++
++    override fun getString(key: String, defValue: String?) = prefs.getString(key, defValue)
++
++    override fun putString(key: String, value: String?) = prefs.edit { putString(key, value?.trim()) }
++}
++
++@Serializable
++private data class BackendError(val detail: String)
++
++/**
++ * Explain why a request to the server failed. Reads the body of the response, so call it only once.
++ */
++fun Throwable.backendMessage(context: Context): String = when (this) {
++    is BackendNotConfigured -> context.getString(R.string.fork_not_configured)
++    is HttpException -> runCatching {
++        JsonHelper.json.decodeFromString<BackendError>(response()!!.errorBody()!!.string()).detail
++    }.getOrDefault("HTTP ${code()}")
++
++    is IOException -> context.getString(R.string.fork_unreachable)
++    else -> localizedMessage ?: javaClass.simpleName
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSettings.kt b/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+new file mode 100644
+index 000000000..53d04f242
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+@@ -0,0 +1,91 @@
++package com.github.libretube.fork
++
++import android.content.SharedPreferences
++import android.text.format.DateUtils
++import androidx.core.content.edit
++import androidx.lifecycle.DefaultLifecycleObserver
++import androidx.lifecycle.LifecycleOwner
++import androidx.lifecycle.lifecycleScope
++import androidx.preference.EditTextPreference
++import androidx.preference.Preference
++import androidx.preference.PreferenceFragmentCompat
++import com.github.libretube.R
++import com.github.libretube.extensions.toastFromMainThread
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++
++/**
++ * Wire up the "personal server" category of the backup settings.
++ */
++fun PreferenceFragmentCompat.setupBackendSettings() {
++    val address = findPreference<EditTextPreference>("fork_backend_url") ?: return
++    val token = findPreference<EditTextPreference>("fork_backend_token") ?: return
++    val backupNow = findPreference<Preference>("fork_backup_now") ?: return
++
++    fun showStatus() {
++        val error = Backend.prefs.getString(Backend.LAST_ERROR, null)
++        val lastBackup = Backend.prefs.getLong(Backend.LAST_BACKUP, 0)
++        backupNow.isEnabled = Backend.isConfigured
++        backupNow.summary = listOfNotNull(
++            if (lastBackup == 0L) getString(R.string.fork_no_backup)
++            else getString(R.string.fork_last_backup, DateUtils.getRelativeTimeSpanString(lastBackup)),
++            error?.let { getString(R.string.fork_last_error, it) }
++        ).joinToString("\n")
++    }
++
++    // both are read and written directly in the preferences of the server
++    address.bindToBackend(Backend.URL)
++    address.summaryProvider = Preference.SummaryProvider<EditTextPreference> {
++        it.text?.ifBlank { null } ?: getString(R.string.fork_backend_url_summary)
++    }
++    address.setOnPreferenceChangeListener { _, newValue ->
++        val isValid = (newValue as String).isBlank() || Backend.parseUrl(newValue) != null
++        if (!isValid) context?.toastFromMainThread(R.string.invalid_input)
++        isValid
++    }
++
++    token.bindToBackend(Backend.TOKEN)
++    token.summaryProvider = Preference.SummaryProvider<EditTextPreference> {
++        getString(if (it.text.isNullOrBlank()) R.string.fork_token_missing else R.string.fork_token_set)
++    }
++
++    showStatus()
++    // the values are saved after the change listeners, so listen to the storage instead
++    val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
++        view?.post { if (isAdded) showStatus() }
++    }
++    Backend.prefs.registerOnSharedPreferenceChangeListener(listener)
++    lifecycle.addObserver(object : DefaultLifecycleObserver {
++        override fun onDestroy(owner: LifecycleOwner) {
++            Backend.prefs.unregisterOnSharedPreferenceChangeListener(listener)
++        }
++    })
++
++    backupNow.setOnPreferenceClickListener {
++        backupNow.isEnabled = false
++        backupNow.summary = getString(R.string.fork_backup_running)
++        // the fragment may be gone when the request ends
++        val context = requireContext().applicationContext
++        lifecycleScope.launch {
++            val error = withContext(Dispatchers.IO) {
++                runCatching {
++                    BackendSyncWorker.uploadSessions()
++                    BackendSyncWorker.uploadBackup()
++                }.exceptionOrNull()?.backendMessage(context)
++            }
++            Backend.prefs.edit {
++                if (error == null) remove(Backend.LAST_ERROR) else putString(Backend.LAST_ERROR, error)
++            }
++            showStatus()
++        }
++        true
++    }
++}
++
++fun EditTextPreference.bindToBackend(key: String) {
++    preferenceDataStore = Backend
++    text = Backend.getString(key, "")
++    this.key = key
++    isPersistent = true
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+new file mode 100644
+index 000000000..7a4faddfe
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+@@ -0,0 +1,120 @@
++package com.github.libretube.fork
++
++import android.content.Context
++import android.util.Log
++import androidx.core.content.edit
++import androidx.work.Constraints
++import androidx.work.CoroutineWorker
++import androidx.work.ExistingPeriodicWorkPolicy
++import androidx.work.ExistingWorkPolicy
++import androidx.work.NetworkType
++import androidx.work.OneTimeWorkRequestBuilder
++import androidx.work.PeriodicWorkRequestBuilder
++import androidx.work.WorkManager
++import androidx.work.WorkerParameters
++import androidx.work.workDataOf
++import com.github.libretube.LibreTubeApp
++import com.github.libretube.api.JsonHelper
++import com.github.libretube.db.DatabaseHolder.Database
++import com.github.libretube.extensions.TAG
++import com.github.libretube.obj.BackupFile
++import com.github.libretube.ui.dialogs.BackupDialog.BackupOption
++import kotlinx.coroutines.CancellationException
++import okhttp3.MediaType.Companion.toMediaType
++import okhttp3.RequestBody.Companion.toRequestBody
++import retrofit2.HttpException
++import java.util.concurrent.TimeUnit
++
++/**
++ * Sends the watch sessions, and the whole backup when [KEY_BACKUP] is set.
++ */
++class BackendSyncWorker(context: Context, parameters: WorkerParameters) :
++    CoroutineWorker(context, parameters) {
++
++    override suspend fun doWork(): Result {
++        if (!Backend.isConfigured) return Result.success()
++
++        return try {
++            uploadSessions()
++            if (inputData.getBoolean(KEY_BACKUP, false)) uploadBackup()
++            Backend.prefs.edit { remove(Backend.LAST_ERROR) }
++            Result.success()
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            Log.e(TAG(), "sync failed: $e")
++            // a refused request will be refused again, wait for the next scheduled run
++            val isRefused = e is HttpException && e.code() in 400..499
++            Backend.prefs.edit { putString(Backend.LAST_ERROR, e.backendMessage(applicationContext)) }
++            if (isRefused) Result.failure() else Result.retry()
++        }
++    }
++
++    companion object {
++        private const val KEY_BACKUP = "backup"
++        private const val DAILY_WORK = "fork_daily_backup"
++        private const val SESSIONS_WORK = "fork_sessions"
++        private const val BATCH_SIZE = 100
++
++        private val network = Constraints.Builder()
++            .setRequiredNetworkType(NetworkType.CONNECTED)
++            .build()
++
++        fun scheduleDaily(context: Context) {
++            val work = PeriodicWorkRequestBuilder<BackendSyncWorker>(1, TimeUnit.DAYS)
++                .setInputData(workDataOf(KEY_BACKUP to true))
++                .setConstraints(network)
++                .build()
++            WorkManager.getInstance(context)
++                .enqueueUniquePeriodicWork(DAILY_WORK, ExistingPeriodicWorkPolicy.KEEP, work)
++        }
++
++        /**
++         * Send the sessions soon. The delay leaves time to save the last one, and groups short videos.
++         */
++        fun scheduleSessions() {
++            if (!Backend.isConfigured) return
++            val work = OneTimeWorkRequestBuilder<BackendSyncWorker>()
++                .setInitialDelay(30, TimeUnit.SECONDS)
++                .setConstraints(network)
++                .build()
++            WorkManager.getInstance(LibreTubeApp.instance)
++                .enqueueUniqueWork(SESSIONS_WORK, ExistingWorkPolicy.REPLACE, work)
++        }
++
++        suspend fun uploadSessions() {
++            val dao = ForkDatabase.instance.watchSessionDao()
++            while (true) {
++                val sessions = dao.unsynced(BATCH_SIZE)
++                if (sessions.isEmpty()) return
++
++                Backend.api.uploadViews(
++                    sessions.map {
++                        val video = Database.watchHistoryDao().findById(it.videoId)
++                        ViewUpload(
++                            id = it.id,
++                            video_id = it.videoId,
++                            title = video?.title,
++                            channel = video?.uploader,
++                            duration_s = video?.duration,
++                            started_at = it.startedAt,
++                            watched_ms = it.watchedMs,
++                            max_position_ms = it.maxPositionMs
++                        )
++                    }
++                )
++                sessions.forEach { dao.markSynced(it.id, it.watchedMs) }
++                if (sessions.size < BATCH_SIZE) return
++            }
++        }
++
++        suspend fun uploadBackup() {
++            val backup = BackupFile()
++            BackupOption.all.forEach { it.onSelected(backup) }
++            val body = JsonHelper.json.encodeToString(backup)
++                .toRequestBody("application/json".toMediaType())
++            Backend.api.uploadBackup(body)
++            Backend.prefs.edit { putLong(Backend.LAST_BACKUP, System.currentTimeMillis()) }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/services/AbstractPlayerService.kt b/app/src/main/java/com/github/libretube/services/AbstractPlayerService.kt
+index dc4aafac8..7f3a27703 100644
+--- a/app/src/main/java/com/github/libretube/services/AbstractPlayerService.kt
++++ b/app/src/main/java/com/github/libretube/services/AbstractPlayerService.kt
+@@ -36,6 +36,7 @@ import com.github.libretube.extensions.TAG
+ import com.github.libretube.extensions.parcelableExtra
+ import com.github.libretube.extensions.toastFromMainThread
+ import com.github.libretube.extensions.updateParameters
++import com.github.libretube.fork.BackendSyncWorker
+ import com.github.libretube.fork.ForkDatabase
+ import com.github.libretube.fork.WatchSessionTracker
+ import com.github.libretube.helpers.PlayerHelper
+@@ -252,6 +253,7 @@ abstract class AbstractPlayerService : MediaLibraryService(), MediaLibrarySessio
+ 
+         // before the player is cleared, which resets its position
+         watchSessionTracker.finish(exoPlayer?.currentPosition ?: 0)
++        BackendSyncWorker.scheduleSessions()
+         exoPlayer?.clearMediaItems()
+ 
+         this.videoId = videoId
+@@ -477,6 +479,7 @@ abstract class AbstractPlayerService : MediaLibraryService(), MediaLibrarySessio
+         handler.postDelayed(50) {
+             saveWatchPosition()
+             watchSessionTracker.finish(exoPlayer?.currentPosition ?: 0)
++            BackendSyncWorker.scheduleSessions()
+ 
+             notificationProvider = null
+             watchPositionTimer.destroy()
+diff --git a/app/src/main/java/com/github/libretube/ui/dialogs/BackupDialog.kt b/app/src/main/java/com/github/libretube/ui/dialogs/BackupDialog.kt
+index a731ddafd..d2f9eaf58 100644
+--- a/app/src/main/java/com/github/libretube/ui/dialogs/BackupDialog.kt
++++ b/app/src/main/java/com/github/libretube/ui/dialogs/BackupDialog.kt
+@@ -78,20 +78,25 @@ class BackupDialog : DialogFragment() {
+                 PreferenceItem(key, jsonValue)
+             }
+         })
++
++        companion object {
++            // a getter, as the objects may not be initialized yet when the class is loaded
++            val all get() = listOf(
++                WatchHistory,
++                WatchPositions,
++                SearchHistory,
++                LocalSubscriptions,
++                CustomInstances,
++                PlaylistBookmarks,
++                LocalPlaylists,
++                SubscriptionGroups,
++                Preferences
++            )
++        }
+     }
+ 
+     override fun onCreateDialog(savedInstanceState: Bundle?): Dialog {
+-        val backupOptions = listOf(
+-            BackupOption.WatchHistory,
+-            BackupOption.WatchPositions,
+-            BackupOption.SearchHistory,
+-            BackupOption.LocalSubscriptions,
+-            BackupOption.CustomInstances,
+-            BackupOption.PlaylistBookmarks,
+-            BackupOption.LocalPlaylists,
+-            BackupOption.SubscriptionGroups,
+-            BackupOption.Preferences
+-        )
++        val backupOptions = BackupOption.all
+ 
+         val backupItems = backupOptions.map { context?.getString(it.name)!! }.toTypedArray()
+ 
+diff --git a/app/src/main/java/com/github/libretube/ui/preferences/BackupRestoreSettings.kt b/app/src/main/java/com/github/libretube/ui/preferences/BackupRestoreSettings.kt
+index 4106cba70..80de36431 100644
+--- a/app/src/main/java/com/github/libretube/ui/preferences/BackupRestoreSettings.kt
++++ b/app/src/main/java/com/github/libretube/ui/preferences/BackupRestoreSettings.kt
+@@ -13,6 +13,7 @@ import com.github.libretube.constants.IntentData
+ import com.github.libretube.constants.PreferenceKeys
+ import com.github.libretube.databinding.DialogImportExportFormatChooserBinding
+ import com.github.libretube.enums.ImportFormat
++import com.github.libretube.fork.setupBackendSettings
+ import com.github.libretube.helpers.BackupHelper
+ import com.github.libretube.helpers.ImportHelper
+ import com.github.libretube.helpers.PreferenceHelper
+@@ -213,6 +214,8 @@ class BackupRestoreSettings : BasePreferenceFragment() {
+             getBackupFile.launch(JSON)
+             true
+         }
++
++        setupBackendSettings()
+     }
+ 
+     companion object {
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index 9b498494c..94af99ab9 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -3,4 +3,17 @@
+     <string name="fork_state_started">Commencée</string>
+     <string name="fork_state_seen">Vue</string>
+     <string name="fork_state_hidden">Masquée</string>
++    <string name="fork_backend">Serveur personnel</string>
++    <string name="fork_backend_url">Adresse</string>
++    <string name="fork_backend_url_summary">Par exemple libretube.exemple.fr</string>
++    <string name="fork_backend_token">Jeton</string>
++    <string name="fork_token_missing">Non renseigné</string>
++    <string name="fork_token_set">Renseigné</string>
++    <string name="fork_backup_now">Sauvegarder maintenant</string>
++    <string name="fork_backup_running">Sauvegarde en cours…</string>
++    <string name="fork_no_backup">Pas encore de sauvegarde. Une fois le serveur réglé, elle part chaque jour.</string>
++    <string name="fork_last_backup">Dernière sauvegarde : %1$s</string>
++    <string name="fork_last_error">Dernier essai en échec : %1$s</string>
++    <string name="fork_not_configured">Renseigne l\'adresse et le jeton du serveur dans Réglages, Sauvegarde et restauration.</string>
++    <string name="fork_unreachable">Le serveur ne répond pas. Es-tu connecté au réseau de la maison ou au VPN ?</string>
+ </resources>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index 2e8a265de..ebfff67b2 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -3,4 +3,17 @@
+     <string name="fork_state_started">Started</string>
+     <string name="fork_state_seen">Watched</string>
+     <string name="fork_state_hidden">Hidden</string>
++    <string name="fork_backend">Personal server</string>
++    <string name="fork_backend_url">Address</string>
++    <string name="fork_backend_url_summary">For example libretube.example.com</string>
++    <string name="fork_backend_token">Token</string>
++    <string name="fork_token_missing">Not set</string>
++    <string name="fork_token_set">Set</string>
++    <string name="fork_backup_now">Back up now</string>
++    <string name="fork_backup_running">Backing up…</string>
++    <string name="fork_no_backup">No backup yet. Once the server is set, a backup is sent every day.</string>
++    <string name="fork_last_backup">Last backup: %1$s</string>
++    <string name="fork_last_error">Last attempt failed: %1$s</string>
++    <string name="fork_not_configured">Set the address and token of your server in Settings, Backup and restore.</string>
++    <string name="fork_unreachable">The server can\'t be reached.</string>
+ </resources>
+diff --git a/app/src/main/res/xml/fork_backup_rules.xml b/app/src/main/res/xml/fork_backup_rules.xml
+new file mode 100644
+index 000000000..f760dd672
+--- /dev/null
++++ b/app/src/main/res/xml/fork_backup_rules.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- the token of the personal server stays on the phone -->
++<full-backup-content>
++    <exclude domain="sharedpref" path="fork_backend.xml" />
++</full-backup-content>
+diff --git a/app/src/main/res/xml/fork_data_extraction_rules.xml b/app/src/main/res/xml/fork_data_extraction_rules.xml
+new file mode 100644
+index 000000000..a49fc22a6
+--- /dev/null
++++ b/app/src/main/res/xml/fork_data_extraction_rules.xml
+@@ -0,0 +1,10 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- the token of the personal server stays on the phone -->
++<data-extraction-rules>
++    <cloud-backup>
++        <exclude domain="sharedpref" path="fork_backend.xml" />
++    </cloud-backup>
++    <device-transfer>
++        <exclude domain="sharedpref" path="fork_backend.xml" />
++    </device-transfer>
++</data-extraction-rules>
+diff --git a/app/src/main/res/xml/import_export_settings.xml b/app/src/main/res/xml/import_export_settings.xml
+index c7685c58e..ef6aea134 100644
+--- a/app/src/main/res/xml/import_export_settings.xml
++++ b/app/src/main/res/xml/import_export_settings.xml
+@@ -54,4 +54,25 @@
+ 
+     </PreferenceCategory>
+ 
++    <PreferenceCategory app:title="@string/fork_backend">
++
++        <EditTextPreference
++            android:icon="@drawable/ic_region"
++            app:key="fork_backend_url"
++            app:persistent="false"
++            app:title="@string/fork_backend_url" />
++
++        <EditTextPreference
++            android:icon="@drawable/ic_locked"
++            app:key="fork_backend_token"
++            app:persistent="false"
++            app:title="@string/fork_backend_token" />
++
++        <Preference
++            android:icon="@drawable/ic_upload"
++            app:key="fork_backup_now"
++            app:title="@string/fork_backup_now" />
++
++    </PreferenceCategory>
++
+ </PreferenceScreen>
+\ No newline at end of file
+-- 
+2.47.3
+
