@@ -1,0 +1,705 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 24 Dec 2026 00:16:04 +0100
+Subject: [PATCH] feat(history): tell watched, started and hidden videos apart
+
+Measure the time really spent on each video in a separate database, so that videos marked as watched by hand are not mixed up with videos that were played. The history shows the state and the time spent, and can be filtered by state.
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../libretube/constants/PreferenceKeys.kt     |  1 +
+ .../com/github/libretube/fork/WatchSession.kt | 70 ++++++++++++++++
+ .../libretube/fork/WatchSessionTracker.kt     | 68 +++++++++++++++
+ .../com/github/libretube/fork/WatchState.kt   | 77 +++++++++++++++++
+ .../services/AbstractPlayerService.kt         | 23 ++++-
+ .../ui/adapters/WatchHistoryAdapter.kt        | 11 ++-
+ .../ui/fragments/WatchHistoryFragment.kt      | 24 +++---
+ .../libretube/ui/models/WatchHistoryModel.kt  | 36 ++++----
+ .../ui/preferences/HistorySettings.kt         |  2 +
+ .../ui/sheets/VideoOptionsBottomSheet.kt      |  2 +
+ .../res/layout/fragment_watch_history.xml     | 11 ++-
+ app/src/main/res/values-fr/fork_strings.xml   |  6 ++
+ app/src/main/res/values/fork_strings.xml      |  6 ++
+ .../github/libretube/fork/WatchSessionTest.kt | 83 +++++++++++++++++++
+ 14 files changed, 391 insertions(+), 29 deletions(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/WatchSession.kt
+ create mode 100644 app/src/main/java/com/github/libretube/fork/WatchSessionTracker.kt
+ create mode 100644 app/src/main/java/com/github/libretube/fork/WatchState.kt
+ create mode 100644 app/src/main/res/values-fr/fork_strings.xml
+ create mode 100644 app/src/main/res/values/fork_strings.xml
+ create mode 100644 app/src/test/java/com/github/libretube/fork/WatchSessionTest.kt
+
+diff --git a/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt b/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt
+index 7f7e2700d..76e537372 100644
+--- a/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt
++++ b/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt
+@@ -123,6 +123,7 @@ object PreferenceKeys {
+ 
+     // History
+     const val SELECTED_HISTORY_STATUS_FILTER = "filter_history_status"
++    const val FORK_HISTORY_STATES = "fork_history_states"
+ 
+     // Internally saved data / not a preference
+     const val ERROR_LOG = "error_log"
+diff --git a/app/src/main/java/com/github/libretube/fork/WatchSession.kt b/app/src/main/java/com/github/libretube/fork/WatchSession.kt
+new file mode 100644
+index 000000000..15be8ada3
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/WatchSession.kt
+@@ -0,0 +1,70 @@
++package com.github.libretube.fork
++
++import androidx.room.Dao
++import androidx.room.Database
++import androidx.room.Embedded
++import androidx.room.Entity
++import androidx.room.PrimaryKey
++import androidx.room.Query
++import androidx.room.Room
++import androidx.room.RoomDatabase
++import androidx.room.Upsert
++import com.github.libretube.LibreTubeApp
++
++/**
++ * One playback of a video. [watchedMs] is real time spent playing: pauses don't count.
++ */
++@Entity(tableName = "watchSession")
++data class WatchSession(
++    @PrimaryKey val id: String,
++    val videoId: String,
++    val startedAt: Long,
++    val watchedMs: Long,
++    val maxPositionMs: Long,
++    val synced: Boolean = false,
++    // still sent to the server, but no longer part of the state of the video in the app
++    val forgotten: Boolean = false
++)
++
++data class WatchTotals(val watchedMs: Long, val maxPositionMs: Long)
++
++data class VideoWatchTotals(val videoId: String, @Embedded val totals: WatchTotals)
++
++@Dao
++interface WatchSessionDao {
++    @Upsert
++    suspend fun upsert(session: WatchSession)
++
++    @Query("SELECT COALESCE(SUM(watchedMs), 0) AS watchedMs, COALESCE(MAX(maxPositionMs), 0) AS maxPositionMs FROM watchSession WHERE videoId = :videoId AND NOT forgotten")
++    suspend fun totals(videoId: String): WatchTotals
++
++    @Query("SELECT videoId, SUM(watchedMs) AS watchedMs, MAX(maxPositionMs) AS maxPositionMs FROM watchSession WHERE NOT forgotten GROUP BY videoId")
++    suspend fun allTotals(): List<VideoWatchTotals>
++
++    @Query("UPDATE watchSession SET forgotten = 1 WHERE videoId = :videoId")
++    suspend fun forget(videoId: String)
++
++    @Query("UPDATE watchSession SET forgotten = 1")
++    suspend fun forgetAll()
++
++    @Query("SELECT * FROM watchSession WHERE synced = 0 ORDER BY startedAt LIMIT :limit")
++    suspend fun unsynced(limit: Int): List<WatchSession>
++
++    // the watched time is compared because the session may have grown during the upload
++    @Query("UPDATE watchSession SET synced = 1 WHERE id = :id AND watchedMs = :watchedMs")
++    suspend fun markSynced(id: String, watchedMs: Long)
++}
++
++/**
++ * Separate from the upstream database, whose schema version belongs to upstream.
++ */
++@Database(entities = [WatchSession::class], version = 1, exportSchema = false)
++abstract class ForkDatabase : RoomDatabase() {
++    abstract fun watchSessionDao(): WatchSessionDao
++
++    companion object {
++        val instance by lazy {
++            Room.databaseBuilder(LibreTubeApp.instance, ForkDatabase::class.java, "fork.db").build()
++        }
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/WatchSessionTracker.kt b/app/src/main/java/com/github/libretube/fork/WatchSessionTracker.kt
+new file mode 100644
+index 000000000..f4fa6a8cb
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/WatchSessionTracker.kt
+@@ -0,0 +1,68 @@
++package com.github.libretube.fork
++
++import java.util.UUID
++
++/**
++ * Measures how long a video is really played. Must be called from a single thread.
++ *
++ * @param clock monotonic time in milliseconds
++ * @param save called with the current session every [SAVE_INTERVAL_MS], on pause and at the end
++ */
++class WatchSessionTracker(
++    private val clock: () -> Long,
++    private val wallClock: () -> Long = System::currentTimeMillis,
++    private val save: (WatchSession) -> Unit
++) {
++    private var session: WatchSession? = null
++    private var playingSince: Long? = null
++    private var lastSave = 0L
++
++    fun onPlayingChanged(videoId: String, isPlaying: Boolean, positionMs: Long) {
++        if (isPlaying) {
++            if (session?.videoId != videoId) {
++                finish(positionMs = 0)
++                session = WatchSession(UUID.randomUUID().toString(), videoId, wallClock(), 0, 0)
++                lastSave = clock()
++            }
++            if (playingSince == null) playingSince = clock()
++        } else {
++            accumulate(positionMs)
++            playingSince = null
++            saveNow()
++        }
++    }
++
++    fun onTick(positionMs: Long) {
++        if (playingSince == null) return
++        accumulate(positionMs)
++        if (clock() - lastSave >= SAVE_INTERVAL_MS) saveNow()
++    }
++
++    fun finish(positionMs: Long) {
++        accumulate(positionMs)
++        saveNow()
++        session = null
++        playingSince = null
++    }
++
++    private fun accumulate(positionMs: Long) {
++        val since = playingSince ?: return
++        val now = clock()
++        session = session?.let {
++            it.copy(
++                watchedMs = it.watchedMs + (now - since),
++                maxPositionMs = maxOf(it.maxPositionMs, positionMs)
++            )
++        }
++        playingSince = now
++    }
++
++    private fun saveNow() {
++        lastSave = clock()
++        session?.takeIf { it.watchedMs > 0 }?.let(save)
++    }
++
++    companion object {
++        const val SAVE_INTERVAL_MS = 10_000L
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/WatchState.kt b/app/src/main/java/com/github/libretube/fork/WatchState.kt
+new file mode 100644
+index 000000000..86ff53445
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/WatchState.kt
+@@ -0,0 +1,77 @@
++package com.github.libretube.fork
++
++import android.content.Context
++import android.icu.text.MeasureFormat
++import android.icu.util.Measure
++import android.icu.util.MeasureUnit
++import androidx.annotation.StringRes
++import com.github.libretube.R
++import com.github.libretube.db.DatabaseHelper
++import com.github.libretube.db.DatabaseHolder.Database
++import com.github.libretube.db.obj.WatchHistoryItem
++
++/**
++ * What a watch history entry really means. [flag] is the bit used to store the selected filters.
++ */
++enum class WatchState(val flag: Int, @StringRes val label: Int) {
++    STARTED(1, R.string.fork_state_started),
++    SEEN(2, R.string.fork_state_seen),
++    HIDDEN(4, R.string.fork_state_hidden);
++
++    companion object {
++        const val ALL_FLAGS = 7
++
++        /**
++         * @param positionMs the stored watch position, [Long.MAX_VALUE] if marked as watched by hand
++         */
++        fun of(totals: WatchTotals, positionMs: Long?, durationSeconds: Long?): WatchState = when {
++            totals.watchedMs > 0 ->
++                if (isFinished(totals.maxPositionMs, durationSeconds)) SEEN else STARTED
++
++            positionMs == Long.MAX_VALUE -> HIDDEN
++            positionMs != null && isFinished(positionMs, durationSeconds) -> SEEN
++            else -> STARTED
++        }
++
++        // a live stream has no duration and is never finished
++        private fun isFinished(positionMs: Long, durationSeconds: Long?) =
++            (durationSeconds ?: 0) > 0 && DatabaseHelper.isVideoWatched(positionMs, durationSeconds)
++    }
++}
++
++data class WatchInfo(val state: WatchState, val watchedMs: Long) {
++    fun format(context: Context): String {
++        val state = context.getString(state.label)
++        if (watchedMs <= 0) return state
++
++        val minutes = watchedMs / 60_000
++        val formatter = MeasureFormat.getInstance(
++            context.resources.configuration.locales[0],
++            MeasureFormat.FormatWidth.SHORT
++        )
++        val time = when {
++            minutes == 0L -> formatter.format(Measure(watchedMs / 1000, MeasureUnit.SECOND))
++            minutes < 60 -> formatter.format(Measure(minutes, MeasureUnit.MINUTE))
++            else -> formatter.formatMeasures(
++                Measure(minutes / 60, MeasureUnit.HOUR),
++                Measure(minutes % 60, MeasureUnit.MINUTE)
++            )
++        }
++        return "$state · $time"
++    }
++}
++
++suspend fun WatchHistoryItem.loadWatchInfo(): WatchInfo {
++    val totals = ForkDatabase.instance.watchSessionDao().totals(videoId)
++    val position = DatabaseHelper.getWatchPosition(videoId)
++    return WatchInfo(WatchState.of(totals, position, duration), totals.watchedMs)
++}
++
++/**
++ * All states at once, to filter a long history without queries for every video.
++ */
++suspend fun loadWatchStates(): (WatchHistoryItem) -> WatchState {
++    val totals = ForkDatabase.instance.watchSessionDao().allTotals().associate { it.videoId to it.totals }
++    val positions = Database.watchPositionDao().getAll().associate { it.videoId to it.position }
++    return { WatchState.of(totals[it.videoId] ?: WatchTotals(0, 0), positions[it.videoId], it.duration) }
++}
+diff --git a/app/src/main/java/com/github/libretube/services/AbstractPlayerService.kt b/app/src/main/java/com/github/libretube/services/AbstractPlayerService.kt
+index dccb1736c..dc4aafac8 100644
+--- a/app/src/main/java/com/github/libretube/services/AbstractPlayerService.kt
++++ b/app/src/main/java/com/github/libretube/services/AbstractPlayerService.kt
+@@ -4,6 +4,7 @@ import android.content.Intent
+ import android.os.Bundle
+ import android.os.Handler
+ import android.os.Looper
++import android.os.SystemClock
+ import android.view.KeyEvent
+ import androidx.annotation.CallSuper
+ import androidx.annotation.OptIn
+@@ -35,6 +36,8 @@ import com.github.libretube.extensions.TAG
+ import com.github.libretube.extensions.parcelableExtra
+ import com.github.libretube.extensions.toastFromMainThread
+ import com.github.libretube.extensions.updateParameters
++import com.github.libretube.fork.ForkDatabase
++import com.github.libretube.fork.WatchSessionTracker
+ import com.github.libretube.helpers.PlayerHelper
+ import com.github.libretube.helpers.PlayerHelper.getCurrentSegment
+ import com.github.libretube.ui.activities.MainActivity
+@@ -65,10 +68,21 @@ abstract class AbstractPlayerService : MediaLibraryService(), MediaLibrarySessio
+     val handler = Handler(Looper.getMainLooper())
+ 
+     private val watchPositionTimer = PauseableTimer(
+-        onTick = ::saveWatchPosition,
++        onTick = {
++            saveWatchPosition()
++            watchSessionTracker.onTick(exoPlayer?.currentPosition ?: 0)
++        },
+         delayMillis = PlayerHelper.WATCH_POSITION_TIMER_DELAY_MS
+     )
+ 
++    // writes are serialized so that an older state never replaces a newer one
++    private val watchSessionScope = CoroutineScope(Dispatchers.IO.limitedParallelism(1))
++    private val watchSessionTracker = WatchSessionTracker(SystemClock::elapsedRealtime) { session ->
++        if (PlayerHelper.watchHistoryEnabled) watchSessionScope.launch {
++            ForkDatabase.instance.watchSessionDao().upsert(session)
++        }
++    }
++
+     // SponsorBlock Segment data
+     private var sponsorBlockAutoSkip = true
+     protected val sponsorBlockConfig = PlayerHelper.getSponsorBlockCategories()
+@@ -85,6 +99,10 @@ abstract class AbstractPlayerService : MediaLibraryService(), MediaLibrarySessio
+         override fun onIsPlayingChanged(isPlaying: Boolean) {
+             super.onIsPlayingChanged(isPlaying)
+ 
++            if (::videoId.isInitialized) {
++                watchSessionTracker.onPlayingChanged(videoId, isPlaying, exoPlayer?.currentPosition ?: 0)
++            }
++
+             // Start or pause watch position timer
+             if (isPlaying) {
+                 watchPositionTimer.resume()
+@@ -232,6 +250,8 @@ abstract class AbstractPlayerService : MediaLibraryService(), MediaLibrarySessio
+             setExtras(bundleOf(IntentData.videoId to videoId))
+         }
+ 
++        // before the player is cleared, which resets its position
++        watchSessionTracker.finish(exoPlayer?.currentPosition ?: 0)
+         exoPlayer?.clearMediaItems()
+ 
+         this.videoId = videoId
+@@ -456,6 +476,7 @@ abstract class AbstractPlayerService : MediaLibraryService(), MediaLibrarySessio
+         // because there can't be two active playerControllers at the same time.
+         handler.postDelayed(50) {
+             saveWatchPosition()
++            watchSessionTracker.finish(exoPlayer?.currentPosition ?: 0)
+ 
+             notificationProvider = null
+             watchPositionTimer.destroy()
+diff --git a/app/src/main/java/com/github/libretube/ui/adapters/WatchHistoryAdapter.kt b/app/src/main/java/com/github/libretube/ui/adapters/WatchHistoryAdapter.kt
+index e6d881b5f..a64039439 100644
+--- a/app/src/main/java/com/github/libretube/ui/adapters/WatchHistoryAdapter.kt
++++ b/app/src/main/java/com/github/libretube/ui/adapters/WatchHistoryAdapter.kt
+@@ -10,6 +10,7 @@ import com.github.libretube.constants.IntentData
+ import com.github.libretube.databinding.VideoRowBinding
+ import com.github.libretube.db.DatabaseHolder
+ import com.github.libretube.db.obj.WatchHistoryItem
++import com.github.libretube.fork.loadWatchInfo
+ import com.github.libretube.helpers.ImageHelper
+ import com.github.libretube.helpers.NavigationHelper
+ import com.github.libretube.parcelable.PlayerData
+@@ -39,8 +40,9 @@ class WatchHistoryAdapter :
+         holder.binding.apply {
+             videoTitle.text = video.title
+             channelName.text = video.uploader
+-            videoInfo.text =
++            val uploadDate =
+                 video.uploadDate?.takeIf { !video.isLive }?.let { TextUtils.localizeDate(it) }
++            videoInfo.text = uploadDate
+             ImageHelper.loadImage(video.thumbnailUrl, thumbnail)
+ 
+             if (video.duration != null) {
+@@ -87,8 +89,15 @@ class WatchHistoryAdapter :
+             CoroutineScope(Dispatchers.IO).launch {
+                 val isDownloaded =
+                     DatabaseHolder.Database.downloadDao().exists(video.videoId)
++                val watchInfo = video.loadWatchInfo()
+ 
+                 withContext(Dispatchers.Main) {
++                    // the row may show another video by now
++                    val boundPosition = holder.bindingAdapterPosition
++                    if (currentList.getOrNull(boundPosition)?.videoId != video.videoId) return@withContext
++
++                    videoInfo.text =
++                        listOfNotNull(watchInfo.format(root.context), uploadDate).joinToString(" · ")
+                     downloadBadge.isVisible = isDownloaded
+                 }
+             }
+diff --git a/app/src/main/java/com/github/libretube/ui/fragments/WatchHistoryFragment.kt b/app/src/main/java/com/github/libretube/ui/fragments/WatchHistoryFragment.kt
+index 6eb2be3fd..54aef48e8 100644
+--- a/app/src/main/java/com/github/libretube/ui/fragments/WatchHistoryFragment.kt
++++ b/app/src/main/java/com/github/libretube/ui/fragments/WatchHistoryFragment.kt
+@@ -19,9 +19,11 @@ import com.github.libretube.R
+ import com.github.libretube.databinding.FragmentWatchHistoryBinding
+ import com.github.libretube.db.DatabaseHolder.Database
+ import com.github.libretube.db.obj.WatchHistoryItem
++import com.github.libretube.fork.ForkDatabase
+ import com.github.libretube.extensions.ceilHalf
+ import com.github.libretube.extensions.dpToPx
+ import com.github.libretube.extensions.setOnDismissListener
++import com.github.libretube.fork.WatchState
+ import com.github.libretube.helpers.NavigationHelper
+ import com.github.libretube.parcelable.PlayerData
+ import com.github.libretube.ui.adapters.WatchHistoryAdapter
+@@ -89,8 +91,14 @@ class WatchHistoryFragment : DynamicLayoutManagerFragment(R.layout.fragment_watc
+             }
+         })
+ 
+-        binding.chipContinue.isChecked = viewModel.selectedStatusFilter in arrayOf(0, 1)
+-        binding.chipFinished.isChecked = viewModel.selectedStatusFilter in arrayOf(0, 2)
++        val stateChips = mapOf(
++            binding.chipContinue to WatchState.STARTED,
++            binding.chipFinished to WatchState.SEEN,
++            binding.chipHidden to WatchState.HIDDEN
++        )
++        for ((chip, state) in stateChips) {
++            chip.isChecked = viewModel.selectedStatusFilter and state.flag != 0
++        }
+ 
+         val watchPositionItem = arrayOf(getString(R.string.also_clear_watch_positions))
+         val selected = booleanArrayOf(false)
+@@ -113,6 +121,7 @@ class WatchHistoryFragment : DynamicLayoutManagerFragment(R.layout.fragment_watc
+                             Database.watchHistoryDao().deleteAll()
+                             if (selected[0]) Database.watchPositionDao().deleteAll()
+                         }
++                        if (selected[0]) ForkDatabase.instance.watchSessionDao().forgetAll()
+                     }
+                 }
+                 .setNegativeButton(R.string.cancel, null)
+@@ -120,14 +129,9 @@ class WatchHistoryFragment : DynamicLayoutManagerFragment(R.layout.fragment_watc
+         }
+ 
+         binding.statusFilterChips.setOnCheckedStateChangeListener { _, checkedIds ->
+-            val continueWatchingEnabled = checkedIds.contains(binding.chipContinue.id)
+-            val finishedEnabled = checkedIds.contains(binding.chipFinished.id)
+-            viewModel.selectedStatusFilter = when {
+-                continueWatchingEnabled && finishedEnabled -> 0
+-                continueWatchingEnabled -> 1
+-                finishedEnabled -> 2
+-                else -> 0
+-            }
++            viewModel.selectedStatusFilter =
++                stateChips.filterKeys { it.id in checkedIds }.values.sumOf { it.flag }
++            viewModel.fetchNextPage()
+         }
+ 
+         binding.playAll.setOnClickListener {
+diff --git a/app/src/main/java/com/github/libretube/ui/models/WatchHistoryModel.kt b/app/src/main/java/com/github/libretube/ui/models/WatchHistoryModel.kt
+index 2192729f7..de5e94dbc 100644
+--- a/app/src/main/java/com/github/libretube/ui/models/WatchHistoryModel.kt
++++ b/app/src/main/java/com/github/libretube/ui/models/WatchHistoryModel.kt
+@@ -9,6 +9,8 @@ import com.github.libretube.constants.PreferenceKeys
+ import com.github.libretube.db.DatabaseHelper
+ import com.github.libretube.db.DatabaseHolder
+ import com.github.libretube.db.obj.WatchHistoryItem
++import com.github.libretube.fork.WatchState
++import com.github.libretube.fork.loadWatchStates
+ import com.github.libretube.helpers.PreferenceHelper
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.flow.MutableStateFlow
+@@ -25,42 +27,46 @@ class WatchHistoryModel : ViewModel() {
+     private var isLoading = false
+ 
+     private val selectedStatus = MutableStateFlow(
+-        PreferenceHelper.getInt(PreferenceKeys.SELECTED_HISTORY_STATUS_FILTER, 0)
++        PreferenceHelper.getInt(PreferenceKeys.FORK_HISTORY_STATES, WatchState.ALL_FLAGS)
+     )
+ 
+     val filteredWatchHistory =
+         combine(watchHistory.asFlow(), selectedStatus) { history, _ -> history }
+-            .flowOn(Dispatchers.IO).map { history -> history.filter { it.shouldIncludeByFilters() } }
++            .map { history -> filterByState(history) }
++            .flowOn(Dispatchers.IO)
+             .asLiveData()
+ 
+     var selectedStatusFilter
+         get() = selectedStatus.value
+         set(value) {
+-            PreferenceHelper.putInt(PreferenceKeys.SELECTED_HISTORY_STATUS_FILTER, value)
++            PreferenceHelper.putInt(PreferenceKeys.FORK_HISTORY_STATES, value)
+             selectedStatus.value = value
+         }
+ 
+-    private suspend fun WatchHistoryItem.shouldIncludeByFilters(): Boolean {
+-        // no watch position filter
+-        if (selectedStatusFilter == 0) return true
++    private suspend fun filterByState(history: List<WatchHistoryItem>): List<WatchHistoryItem> {
++        if (selectedStatusFilter == WatchState.ALL_FLAGS) return history
+ 
+-        return when (selectedStatusFilter) {
+-            1 -> DatabaseHelper.filterByWatchStatus(this)
+-            2 -> DatabaseHelper.filterByWatchStatus(this, false)
+-            else -> throw IllegalArgumentException()
+-        }
++        val stateOf = loadWatchStates()
++        return history.filter { stateOf(it).flag and selectedStatusFilter != 0 }
+     }
+ 
+     fun fetchNextPage() = viewModelScope.launch(Dispatchers.IO) {
+         if (isLoading) return@launch
+         isLoading = true
+ 
+-        val newHistory = withContext(Dispatchers.IO) {
+-            DatabaseHelper.getWatchHistoryPage(currentPage, HISTORY_PAGE_SIZE)
+-        }
++        // keep loading until there is a full page of matching items: a page without any match
++        // can't be scrolled, so the next one would never be requested
++        val newHistory = mutableListOf<WatchHistoryItem>()
++        val stateOf = loadWatchStates()
++        do {
++            val page = withContext(Dispatchers.IO) {
++                DatabaseHelper.getWatchHistoryPage(currentPage, HISTORY_PAGE_SIZE)
++            }
++            newHistory += page
++            currentPage++
++        } while (page.isNotEmpty() && newHistory.count { stateOf(it).flag and selectedStatusFilter != 0 } < HISTORY_PAGE_SIZE)
+ 
+         isLoading = false
+-        currentPage++
+ 
+         watchHistory.postValue(
+             watchHistory.value.orEmpty().toMutableList().apply {
+diff --git a/app/src/main/java/com/github/libretube/ui/preferences/HistorySettings.kt b/app/src/main/java/com/github/libretube/ui/preferences/HistorySettings.kt
+index 5800919fe..8188ea617 100644
+--- a/app/src/main/java/com/github/libretube/ui/preferences/HistorySettings.kt
++++ b/app/src/main/java/com/github/libretube/ui/preferences/HistorySettings.kt
+@@ -5,6 +5,7 @@ import androidx.preference.Preference
+ import com.github.libretube.R
+ import com.github.libretube.constants.PreferenceKeys
+ import com.github.libretube.db.DatabaseHolder.Database
++import com.github.libretube.fork.ForkDatabase
+ import com.github.libretube.ui.base.BasePreferenceFragment
+ import com.google.android.material.dialog.MaterialAlertDialogBuilder
+ import kotlinx.coroutines.CoroutineScope
+@@ -39,6 +40,7 @@ class HistorySettings : BasePreferenceFragment() {
+         clearWatchPositions?.setOnPreferenceClickListener {
+             showClearDialog(R.string.reset_watch_positions) {
+                 Database.watchPositionDao().deleteAll()
++                ForkDatabase.instance.watchSessionDao().forgetAll()
+             }
+             true
+         }
+diff --git a/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt b/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
+index fdc22332c..0d1af6241 100644
+--- a/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
++++ b/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
+@@ -16,6 +16,7 @@ import com.github.libretube.extensions.parcelable
+ import com.github.libretube.extensions.toID
+ import com.github.libretube.helpers.DownloadHelper
+ import com.github.libretube.helpers.NavigationHelper
++import com.github.libretube.fork.ForkDatabase
+ import com.github.libretube.helpers.PlayerHelper
+ import com.github.libretube.helpers.PreferenceHelper
+ import com.github.libretube.obj.ShareData
+@@ -131,6 +132,7 @@ class VideoOptionsBottomSheet : BaseBottomSheet() {
+                     withContext(Dispatchers.IO) {
+                         DatabaseHolder.Database.watchPositionDao().deleteByVideoId(videoId)
+                         DatabaseHolder.Database.watchHistoryDao().deleteByVideoId(videoId)
++                        ForkDatabase.instance.watchSessionDao().forget(videoId)
+                     }
+                     setFragmentResult(VIDEO_OPTIONS_SHEET_REQUEST_KEY, bundleOf())
+                 }
+diff --git a/app/src/main/res/layout/fragment_watch_history.xml b/app/src/main/res/layout/fragment_watch_history.xml
+index 124ab4062..c3e2ef004 100644
+--- a/app/src/main/res/layout/fragment_watch_history.xml
++++ b/app/src/main/res/layout/fragment_watch_history.xml
+@@ -60,14 +60,21 @@
+                         style="@style/Widget.Material3.Chip.Filter"
+                         android:layout_width="wrap_content"
+                         android:layout_height="wrap_content"
+-                        android:text="@string/continue_watching" />
++                        android:text="@string/fork_state_started" />
+ 
+                     <com.google.android.material.chip.Chip
+                         android:id="@+id/chip_finished"
+                         style="@style/Widget.Material3.Chip.Filter"
+                         android:layout_width="wrap_content"
+                         android:layout_height="wrap_content"
+-                        android:text="@string/finished" />
++                        android:text="@string/fork_state_seen" />
++
++                    <com.google.android.material.chip.Chip
++                        android:id="@+id/chip_hidden"
++                        style="@style/Widget.Material3.Chip.Filter"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:text="@string/fork_state_hidden" />
+ 
+                 </com.google.android.material.chip.ChipGroup>
+ 
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+new file mode 100644
+index 000000000..9b498494c
+--- /dev/null
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="fork_state_started">Commencée</string>
++    <string name="fork_state_seen">Vue</string>
++    <string name="fork_state_hidden">Masquée</string>
++</resources>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+new file mode 100644
+index 000000000..2e8a265de
+--- /dev/null
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <string name="fork_state_started">Started</string>
++    <string name="fork_state_seen">Watched</string>
++    <string name="fork_state_hidden">Hidden</string>
++</resources>
+diff --git a/app/src/test/java/com/github/libretube/fork/WatchSessionTest.kt b/app/src/test/java/com/github/libretube/fork/WatchSessionTest.kt
+new file mode 100644
+index 000000000..7071ecb49
+--- /dev/null
++++ b/app/src/test/java/com/github/libretube/fork/WatchSessionTest.kt
+@@ -0,0 +1,83 @@
++package com.github.libretube.fork
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNotEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class WatchSessionTest {
++    private var now = 1_000L
++    private val saved = mutableListOf<WatchSession>()
++    private val tracker = WatchSessionTracker({ now }, { now }, saved::add)
++
++    @Test
++    fun pausesAreNotCounted() {
++        tracker.onPlayingChanged("a", true, 0)
++        now += 5_000
++        tracker.onPlayingChanged("a", false, 5_000)
++        now += 60_000
++        tracker.onPlayingChanged("a", true, 5_000)
++        now += 3_000
++        tracker.finish(8_000)
++
++        assertEquals(8_000, saved.last().watchedMs)
++        assertEquals(8_000, saved.last().maxPositionMs)
++        assertEquals(1, saved.distinctBy { it.id }.size)
++    }
++
++    @Test
++    fun anotherVideoStartsAnotherSession() {
++        tracker.onPlayingChanged("a", true, 0)
++        now += 4_000
++        tracker.finish(4_000)
++        tracker.onPlayingChanged("b", true, 0)
++        now += 2_000
++        tracker.finish(2_000)
++
++        assertEquals(listOf("a" to 4_000L, "b" to 2_000L), saved.map { it.videoId to it.watchedMs })
++        assertNotEquals(saved[0].id, saved[1].id)
++    }
++
++    @Test
++    fun repeatedCallsCountTimeOnceAndSaveRegularly() {
++        tracker.onPlayingChanged("a", true, 0)
++        tracker.onPlayingChanged("a", true, 0)
++        repeat(25) {
++            now += 1_000
++            tracker.onTick(now)
++            tracker.onTick(now)
++        }
++        assertEquals(listOf(10_000L, 20_000L), saved.map { it.watchedMs })
++    }
++
++    @Test
++    fun seekingBackKeepsTheMaxPosition() {
++        tracker.onPlayingChanged("a", true, 0)
++        now += 1_000
++        tracker.onTick(90_000)
++        now += 1_000
++        tracker.finish(10_000)
++        assertEquals(90_000, saved.last().maxPositionMs)
++    }
++
++    @Test
++    fun nothingIsSavedWithoutPlayback() {
++        tracker.onPlayingChanged("a", false, 0)
++        tracker.finish(0)
++        assertTrue(saved.isEmpty())
++    }
++
++    @Test
++    fun states() {
++        val none = WatchTotals(0, 0)
++        assertEquals(WatchState.HIDDEN, WatchState.of(none, Long.MAX_VALUE, 600))
++        assertEquals(WatchState.SEEN, WatchState.of(none, 590_000, 600))
++        assertEquals(WatchState.STARTED, WatchState.of(none, 100_000, 600))
++        assertEquals(WatchState.STARTED, WatchState.of(none, null, 600))
++        // a live stream has no duration
++        assertEquals(WatchState.STARTED, WatchState.of(WatchTotals(2_000, 2_000), null, 0))
++        // really watched, then marked by hand
++        assertEquals(WatchState.SEEN, WatchState.of(WatchTotals(580_000, 595_000), Long.MAX_VALUE, 600))
++        assertEquals(WatchState.STARTED, WatchState.of(WatchTotals(30_000, 30_000), Long.MAX_VALUE, 600))
++    }
++}
+-- 
+2.47.3
+
