@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>{% block title %}Journal vidéo{% endblock %}</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  {% if request.url.path != "/login" %}
+  <header class="bar">
+    <nav aria-label="Pages">
+      {% for path, label in (("/", "Journal"), ("/history", "Historique"), ("/backups", "Sauvegardes")) %}
+      <a href="{{ path }}"{% if request.url.path == path %} aria-current="page"{% endif %}>{{ label }}</a>
+      {% endfor %}
+    </nav>
+  </header>
+  {% endif %}
+  <main>{% block main %}{% endblock %}</main>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Sauvegardes{% endblock %}
+{% block main %}
+<h1>Sauvegardes</h1>
+{% if files %}
+<p>Pour restaurer : télécharge un fichier sur le téléphone, puis dans l'app ouvre Réglages, Sauvegarde et restauration, Restaurer.</p>
+<ul class="files">
+  {% for file in files %}
+  <li><a href="/backups/{{ file.name }}.json" download>{{ file.date.date() | long_date | capitalize }} à {{ file.date.strftime("%H:%M") }}</a> <span class="muted">{{ (file.size / 1024) | round | int }} Ko</span></li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="muted">Aucune sauvegarde. Dans l'app, règle l'adresse et le jeton du serveur, puis touche « Sauvegarder maintenant ».</p>
+{% endif %}
+<form method="post" action="/logout"><button class="quiet">Se déconnecter</button></form>
+{% endblock %}

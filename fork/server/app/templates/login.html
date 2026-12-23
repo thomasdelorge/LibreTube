@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Connexion{% endblock %}
+{% block main %}
+<form class="login" method="post" action="/login">
+  <h1>Journal vidéo</h1>
+  <label for="token">Jeton du serveur</label>
+  <input id="token" name="token" type="password" autocomplete="current-password" required autofocus
+    {% if error %}aria-invalid="true" aria-describedby="error"{% endif %}>
+  {% if error %}<p id="error" class="error" role="alert">Ce jeton n'est pas le bon. C'est le même que dans les réglages de l'app.</p>{% endif %}
+  <button>Se connecter</button>
+</form>
+{% endblock %}

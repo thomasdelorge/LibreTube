@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block main %}
+<h1 class="lead">
+  {% if week_count %}{{ week_ms | duration }} de vidéo cette semaine, sur {{ week_count }} vidéo{{ "s" if week_count > 1 }}.
+  {% elif total_count %}Rien regardé cette semaine.
+  {% else %}Le journal se remplira à ta prochaine vidéo.{% endif %}
+</h1>
+
+<section aria-labelledby="year">
+  <h2 id="year">Un an de vidéos</h2>
+  <div class="heatmap" tabindex="0" role="group" aria-label="Vidéos par jour, défile horizontalement">
+    <ol class="weeks">
+      {% for week in weeks %}
+      <li>
+        <span class="month" aria-hidden="true">{% if loop.first or week[0].day.month != weeks[loop.index0 - 1][0].day.month %}{{ week[0].day | month }}{% endif %}</span>
+        {% for cell in week %}
+        {% if cell.count %}<a class="day l{{ cell.level }}" href="/history?day={{ cell.day }}" title="{{ cell.day | long_date }} : {{ cell.count }} vidéo{{ 's' if cell.count > 1 }}, {{ cell.watched_ms | duration }}"><span class="sr">{{ cell.day | long_date }} : {{ cell.count }} vidéo{{ "s" if cell.count > 1 }}</span></a>
+        {% else %}<span class="day l0"></span>{% endif %}
+        {% endfor %}
+      </li>
+      {% endfor %}
+    </ol>
+  </div>
+  <p class="legend" aria-hidden="true">Moins {% for level in range(5) %}<span class="day l{{ level }}"></span>{% endfor %} Plus</p>
+  {% if total_count %}
+  <details>
+    <summary>Voir jour par jour</summary>
+    <table>
+      <thead><tr><th scope="col">Jour</th><th scope="col">Vidéos</th><th scope="col">Temps passé</th></tr></thead>
+      <tbody>
+        {% for week in weeks | reverse %}{% for cell in week | reverse %}{% if cell.count %}
+        <tr><td><a href="/history?day={{ cell.day }}">{{ cell.day | long_date }}</a></td><td>{{ cell.count }}</td><td>{{ cell.watched_ms | duration }}</td></tr>
+        {% endif %}{% endfor %}{% endfor %}
+      </tbody>
+    </table>
+  </details>
+  {% endif %}
+</section>
+
+<dl class="figures">
+  <div><dt>Temps passé au total</dt><dd>{{ total_ms | duration }}</dd></div>
+  <div><dt>Vidéos regardées</dt><dd>{{ total_count }}</dd></div>
+  <div><dt>Jours d'affilée</dt><dd>{{ streak }}</dd></div>
+</dl>
+
+<div class="columns">
+  <section aria-labelledby="channels">
+    <h2 id="channels">Chaînes les plus regardées</h2>
+    {% if channels %}
+    <ol class="bars">
+      {% for channel in channels %}
+      <li>
+        <a href="/history?q={{ channel.channel | urlencode }}">{{ channel.channel }}</a>
+        <span>{{ channel.watched_ms | duration }}</span>
+        <progress max="{{ channels[0].watched_ms }}" value="{{ channel.watched_ms }}" aria-label="{{ channel.channel }}"></progress>
+      </li>
+      {% endfor %}
+    </ol>
+    {% else %}<p class="muted">Elles apparaîtront après quelques vidéos.</p>{% endif %}
+  </section>
+  <section aria-labelledby="ratings">
+    <h2 id="ratings">Tes avis</h2>
+    {% if rating_max %}
+    <ol class="bars ratings">
+      {% for emoji, count in ratings %}
+      <li><span>{{ emoji }}</span><span>{{ count }}</span><progress max="{{ rating_max }}" value="{{ count }}" aria-label="{{ emoji }}"></progress></li>
+      {% endfor %}
+    </ol>
+    {% else %}<p class="muted">Note une vidéo dans l'app avec le bouton « Notes ».</p>{% endif %}
+  </section>
+</div>
+{% endblock %}

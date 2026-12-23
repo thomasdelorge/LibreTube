@@ -1,0 +1,37 @@
+[project]
+name = "libretube-backend"
+version = "0.1.0"
+description = "Personal backend for the LibreTube fork: backups, watch history, reviews, transcripts, summaries"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi",
+    "httpx",
+    "jinja2",
+    "python-multipart",
+    "tzdata",
+    "uvicorn",
+    "youtube-transcript-api",
+]
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "SIM", "RUF"]
+ignore = ["E501", "RUF001"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

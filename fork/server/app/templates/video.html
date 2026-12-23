@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}{{ video.title or video.id }}{% endblock %}
+{% macro at(seconds) %}<a class="time" href="https://www.youtube.com/watch?v={{ video.id }}&t={{ seconds }}s" rel="noreferrer">{{ seconds | clock }}</a>{% endmacro %}
+{% block main %}
+<article class="video">
+  <img class="cover" src="https://i.ytimg.com/vi/{{ video.id }}/mqdefault.jpg" alt="" width="320" height="180">
+  <h1>{{ video.title or video.id }}</h1>
+  <p class="muted">{{ video.channel or "Chaîne inconnue" }}{% if video.duration_s and video.duration_s > 0 %}, {{ video.duration_s | clock }}{% endif %}</p>
+  <p class="facts">
+    <span class="state {{ video.state }}">{{ STATES[video.state] }}</span>
+    {% if video.watched_ms %}<span>{{ video.watched_ms | duration }} passées dessus</span>{% endif %}
+  </p>
+  <p><a href="https://www.youtube.com/watch?v={{ video.id }}" rel="noreferrer">Ouvrir la vidéo</a></p>
+
+  {% if video.rating or video.comment %}
+  <section aria-labelledby="review">
+    <h2 id="review">Avis</h2>
+    {% if video.rating %}<p class="rating">{{ RATINGS[video.rating] }} <span class="muted">{{ video.rating }} sur 5</span></p>{% endif %}
+    {% if video.comment %}<p class="prose">{{ video.comment }}</p>{% endif %}
+  </section>
+  {% endif %}
+
+  {% if notes %}
+  <section aria-labelledby="notes">
+    <h2 id="notes">Notes</h2>
+    <ul class="timed">{% for note in notes %}<li>{{ at(note.position_s) }}<span class="prose">{{ note.text }}</span></li>{% endfor %}</ul>
+  </section>
+  {% endif %}
+
+  {% if summary %}
+  <section aria-labelledby="summary">
+    <h2 id="summary">Résumé</h2>
+    <p class="prose">{{ summary.summary }}</p>
+    <ul class="timed">{% for point in summary.points %}<li>{{ at(point.start) }}<span>{{ point.text }}</span></li>{% endfor %}</ul>
+    <p class="muted small">Généré par {{ summary.model }}, peut contenir des erreurs.</p>
+  </section>
+  {% endif %}
+
+  {% if transcript %}
+  <details>
+    <summary>Transcript complet</summary>
+    <ul class="timed">{% for part in transcript %}<li>{{ at(part.start) }}<span>{{ part.text }}</span></li>{% endfor %}</ul>
+  </details>
+  {% endif %}
+
+  {% if views %}
+  <section aria-labelledby="views">
+    <h2 id="views">Lectures</h2>
+    <ul class="plain">{% for view in views %}<li>{{ view.started_at | local_day | long_date | capitalize }}, {{ view.watched_ms | duration }}</li>{% endfor %}</ul>
+  </section>
+  {% endif %}
+</article>
+{% endblock %}
