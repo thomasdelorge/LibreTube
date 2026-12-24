@@ -1,0 +1,543 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 24 Dec 2026 16:33:19 +0100
+Subject: [PATCH] feat: sync playlists and subscription groups with the
+ personal server
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../github/libretube/api/PlaylistsHelper.kt   |  14 +-
+ .../java/com/github/libretube/fork/Backend.kt |   6 +
+ .../libretube/fork/BackendSyncWorker.kt       |   1 +
+ .../java/com/github/libretube/fork/Library.kt | 305 ++++++++++++++++++
+ .../com/github/libretube/fork/SyncStatus.kt   |   5 +-
+ .../com/github/libretube/fork/WatchSession.kt |  11 +-
+ .../ui/adapters/SubscriptionGroupsAdapter.kt  |   6 +-
+ .../ui/sheets/AddChannelToGroupSheet.kt       |   2 +
+ .../libretube/ui/sheets/ChannelGroupsSheet.kt |   2 +
+ .../ui/sheets/EditChannelGroupSheet.kt        |   3 +
+ 10 files changed, 343 insertions(+), 12 deletions(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/Library.kt
+
+diff --git a/app/src/main/java/com/github/libretube/api/PlaylistsHelper.kt b/app/src/main/java/com/github/libretube/api/PlaylistsHelper.kt
+index eb3e0ea97..88f8da4a5 100644
+--- a/app/src/main/java/com/github/libretube/api/PlaylistsHelper.kt
++++ b/app/src/main/java/com/github/libretube/api/PlaylistsHelper.kt
+@@ -1,5 +1,6 @@
+ package com.github.libretube.api
+ 
++import com.github.libretube.fork.Library
+ import androidx.core.text.isDigitsOnly
+ import com.github.libretube.api.obj.Playlist
+ import com.github.libretube.api.obj.Playlists
+@@ -65,27 +66,28 @@ object PlaylistsHelper {
+     }
+ 
+     suspend fun createPlaylist(playlistName: String) =
+-        playlistsRepository.createPlaylist(playlistName)
++        playlistsRepository.createPlaylist(playlistName).also { Library.changed() }
+ 
+     suspend fun addToPlaylist(playlistId: String, vararg videos: StreamItem) =
+         withContext(Dispatchers.IO) {
+-            playlistsRepository.addToPlaylist(playlistId, *videos)
++            playlistsRepository.addToPlaylist(playlistId, *videos).also { Library.changed() }
+         }
+ 
+     suspend fun renamePlaylist(playlistId: String, newName: String) =
+-        playlistsRepository.renamePlaylist(playlistId, newName)
++        playlistsRepository.renamePlaylist(playlistId, newName).also { Library.changed() }
+ 
+     suspend fun changePlaylistDescription(playlistId: String, newDescription: String) =
+-        playlistsRepository.changePlaylistDescription(playlistId, newDescription)
++        playlistsRepository.changePlaylistDescription(playlistId, newDescription).also { Library.changed() }
+ 
+     suspend fun removeFromPlaylist(playlistId: String, index: Int) =
+-        playlistsRepository.removeFromPlaylist(playlistId, index)
++        playlistsRepository.removeFromPlaylist(playlistId, index).also { Library.changed() }
+ 
+     suspend fun importPlaylists(playlists: List<PipedImportPlaylist>) =
+         playlistsRepository.importPlaylists(playlists)
+ 
+     suspend fun clonePlaylist(playlistId: String) = playlistsRepository.clonePlaylist(playlistId)
+-    suspend fun deletePlaylist(playlistId: String) = playlistsRepository.deletePlaylist(playlistId)
++    suspend fun deletePlaylist(playlistId: String) =
++        playlistsRepository.deletePlaylist(playlistId).also { Library.playlistDeleted(playlistId) }
+ 
+     fun getPrivatePlaylistType(): PlaylistType {
+         return if (loggedIn) PlaylistType.PRIVATE else PlaylistType.LOCAL
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index b8b49ee87..f70fd3c18 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -107,6 +107,12 @@ interface BackendApi {
+     @POST("api/feed")
+     suspend fun uploadFeed(@Body videos: List<FeedUpload>)
+ 
++    @GET("api/library")
++    suspend fun getLibrary(): List<LibraryObject>
++
++    @POST("api/library")
++    suspend fun syncLibrary(@Body changes: List<LibraryObject>): List<LibraryObject>
++
+     @GET("api/states")
+     suspend fun getStates(): List<RemoteState>
+ 
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+index 827f48f1e..f97a61a60 100644
+--- a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
++++ b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+@@ -102,6 +102,7 @@ class BackendSyncWorker(context: Context, parameters: WorkerParameters) :
+                 SiteStates::sync,
+                 Subscriptions::sync,
+                 Subscriptions::sendFeed,
++                Library::sync,
+                 ::syncBadges,
+                 if (withBackup) suspend { uploadBackup(); true } else null
+             )
+diff --git a/app/src/main/java/com/github/libretube/fork/Library.kt b/app/src/main/java/com/github/libretube/fork/Library.kt
+new file mode 100644
+index 000000000..a701bcc5d
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/Library.kt
+@@ -0,0 +1,305 @@
++package com.github.libretube.fork
++
++import androidx.core.text.isDigitsOnly
++import androidx.room.Dao
++import androidx.room.Entity
++import androidx.room.Query
++import androidx.room.Upsert
++import com.github.libretube.api.JsonHelper
++import com.github.libretube.db.DatabaseHolder.Database
++import com.github.libretube.db.obj.LocalPlaylist
++import com.github.libretube.db.obj.LocalPlaylistItem
++import com.github.libretube.db.obj.SubscriptionGroup
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.withContext
++import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.decodeFromJsonElement
++import kotlinx.serialization.json.encodeToJsonElement
++import retrofit2.HttpException
++import java.util.UUID
++
++/**
++ * What the app knows about one playlist or one subscription group of the server.
++ *
++ * @param id shared with the server: a UUID for a playlist, the name for a group
++ * @param localKey the id of the playlist in the app, or the name of the group
++ * @param hash of the content at the last change, to notice the next one
++ */
++@Entity(tableName = "libraryState", primaryKeys = ["kind", "id"])
++data class LibraryState(
++    val kind: String,
++    val id: String,
++    val localKey: String,
++    val hash: Int,
++    val changedAt: Long,
++    val deleted: Boolean = false,
++    val synced: Boolean = false
++)
++
++@Dao
++interface LibraryStateDao {
++    @Upsert
++    suspend fun upsert(state: LibraryState)
++
++    @Query("SELECT * FROM libraryState")
++    suspend fun all(): List<LibraryState>
++
++    @Query("SELECT COUNT(*) FROM libraryState WHERE synced = 0")
++    fun countUnsynced(): Flow<Int>
++
++    @Query("UPDATE libraryState SET synced = 1 WHERE kind = :kind AND id = :id AND changedAt = :changedAt")
++    suspend fun markSynced(kind: String, id: String, changedAt: Long)
++}
++
++@Serializable
++data class PlaylistVideo(
++    val video_id: String,
++    val title: String? = null,
++    val channel: String? = null,
++    val duration_s: Long? = null,
++    val thumbnail: String? = null,
++    val uploader_url: String? = null,
++    val upload_date: String? = null
++)
++
++@Serializable
++data class PlaylistContent(val name: String, val description: String = "", val videos: List<PlaylistVideo>)
++
++@Serializable
++data class GroupContent(val name: String, val channels: List<String>, val index: Int = 0)
++
++/**
++ * @param content null once deleted
++ */
++@Serializable
++data class LibraryObject(val kind: String, val id: String, val changed_at: Long, val content: JsonObject?)
++
++/**
++ * Playlists and subscription groups, each synced as a whole: the most recent version wins.
++ */
++object Library {
++    private const val PLAYLIST = "playlist"
++    private const val GROUP = "group"
++    private val dao get() = ForkDatabase.instance.libraryStateDao()
++    private val json get() = JsonHelper.json
++
++    /**
++     * Something was edited: send it soon.
++     */
++    fun changed() = BackendSyncWorker.schedule()
++
++    /**
++     * A playlist or a group was deleted with its button. Only this deletes it on the server.
++     */
++    suspend fun deleted(kind: String, localKey: String) = withContext(Dispatchers.IO) {
++        dao.all().find { it.kind == kind && it.localKey == localKey && !it.deleted }?.let {
++            dao.upsert(it.copy(changedAt = System.currentTimeMillis(), deleted = true, synced = false))
++        }
++        changed()
++    }
++
++    suspend fun playlistDeleted(playlistId: String) {
++        if (playlistId.isDigitsOnly()) deleted(PLAYLIST, playlistId)
++    }
++
++    suspend fun groupDeleted(name: String) = deleted(GROUP, name)
++
++    /** The content of everything on this phone, by kind and local key. */
++    private suspend fun local(): Map<Pair<String, String>, JsonObject> {
++        val playlists = Database.localPlaylistsDao().getAll().map { relation ->
++            val content = PlaylistContent(
++                name = relation.playlist.name.take(500),
++                description = relation.playlist.description.orEmpty().take(10_000),
++                videos = relation.videos.sortedBy { it.id }.map {
++                    PlaylistVideo(
++                        video_id = it.videoId,
++                        title = it.title?.take(500),
++                        channel = it.uploader?.take(500),
++                        duration_s = it.duration,
++                        thumbnail = it.thumbnailUrl?.take(2000),
++                        uploader_url = it.uploaderUrl?.take(500),
++                        upload_date = it.uploadDate?.take(50)
++                    )
++                }.filter { VIDEO_ID.matches(it.video_id) }
++            )
++            (PLAYLIST to relation.playlist.id.toString()) to json.encodeToJsonElement(content) as JsonObject
++        }
++        val groups = Database.subscriptionGroupsDao().getAll().filter { it.name.isNotEmpty() }.map {
++            val content = GroupContent(it.name, it.channels, it.index.coerceAtLeast(0))
++            (GROUP to it.name) to json.encodeToJsonElement(content) as JsonObject
++        }
++        return (playlists + groups).toMap()
++    }
++
++    // the order of the keys does not matter, so that the same content has the same hash
++    private fun hash(content: JsonObject) = content.hashCode()
++
++    private fun decodePlaylist(content: JsonObject) = json.decodeFromJsonElement<PlaylistContent>(content)
++
++    // decoded: the server writes the null fields that the app leaves out
++    private fun isSame(kind: String, one: JsonObject, other: JsonObject) = if (kind == GROUP) {
++        json.decodeFromJsonElement<GroupContent>(one) == json.decodeFromJsonElement<GroupContent>(other)
++    } else {
++        decodePlaylist(one) == decodePlaylist(other)
++    }
++
++    /**
++     * Note what changed here since the last time.
++     *
++     * @param remote used the first time, when this phone and the server meet
++     */
++    private suspend fun detect(remote: List<LibraryObject>) {
++        val known = dao.all()
++        val local = local()
++        val adopted = mutableSetOf<String>()
++        for ((key, content) in local) {
++            val (kind, localKey) = key
++            val state = known.find { it.kind == kind && it.localKey == localKey }
++            if (state != null) {
++                if (state.deleted || state.hash != hash(content)) {
++                    dao.upsert(
++                        state.copy(
++                            hash = hash(content), changedAt = System.currentTimeMillis(),
++                            deleted = false, synced = false
++                        )
++                    )
++                }
++                continue
++            }
++            // never synced: what is on both sides is left to the server
++            val isFirst = known.none { it.kind == kind }
++            val id = when {
++                kind == GROUP -> localKey
++                isFirst -> remote.firstOrNull {
++                    it.kind == PLAYLIST && it.id !in adopted && it.content != null &&
++                        decodePlaylist(it.content).name == decodePlaylist(content).name
++                }?.id ?: UUID.randomUUID().toString()
++                else -> UUID.randomUUID().toString()
++            }
++            adopted.add(id)
++            dao.upsert(
++                LibraryState(kind, id, localKey, hash(content), if (isFirst) 0 else System.currentTimeMillis())
++            )
++        }
++    }
++
++    /**
++     * Write an object of the server on this phone.
++     *
++     * @return its local key
++     */
++    private suspend fun write(item: LibraryObject, localKey: String?): String {
++        if (item.kind == GROUP) {
++            val group = json.decodeFromJsonElement<GroupContent>(item.content!!)
++            Database.subscriptionGroupsDao()
++                .createGroup(SubscriptionGroup(item.id, group.channels, group.index))
++            return item.id
++        }
++        val content = decodePlaylist(item.content!!)
++        val dao = Database.localPlaylistsDao()
++        val existing = dao.getAll().find { it.playlist.id.toString() == localKey }
++        val thumbnail = content.videos.firstOrNull()?.thumbnail.orEmpty()
++        val playlist = LocalPlaylist(
++            id = existing?.playlist?.id ?: 0,
++            name = content.name,
++            thumbnailUrl = thumbnail,
++            description = content.description
++        )
++        val id = if (existing == null) {
++            dao.createPlaylist(playlist).toInt()
++        } else {
++            dao.updatePlaylist(playlist)
++            dao.deletePlaylistItemsByPlaylistId(playlist.id.toString())
++            playlist.id
++        }
++        for (video in content.videos) {
++            dao.addPlaylistVideo(
++                LocalPlaylistItem(
++                    playlistId = id,
++                    videoId = video.video_id,
++                    title = video.title,
++                    uploadDate = video.upload_date,
++                    uploader = video.channel,
++                    uploaderUrl = video.uploader_url,
++                    thumbnailUrl = video.thumbnail,
++                    duration = video.duration_s
++                )
++            )
++        }
++        return id.toString()
++    }
++
++    private suspend fun erase(kind: String, localKey: String) {
++        if (kind == GROUP) {
++            Database.subscriptionGroupsDao().deleteGroup(localKey)
++        } else {
++            Database.localPlaylistsDao().deletePlaylistById(localKey)
++            Database.localPlaylistsDao().deletePlaylistItemsByPlaylistId(localKey)
++        }
++    }
++
++    private suspend fun apply(remote: List<LibraryObject>) {
++        for (item in remote) {
++            val state = dao.all().find { it.kind == item.kind && it.id == item.id }
++            // read again each time: a playlist may have been edited during the sync
++            val here = state?.let { local()[item.kind to it.localKey] }
++            if (state != null && here != null && !state.deleted && hash(here) != state.hash) continue
++
++            val isNewer = state == null || item.changed_at > state.changedAt ||
++                // the first meeting: on equal terms, the server is right
++                (state.changedAt == 0L && item.changed_at == 0L && here != null && item.content != null &&
++                    !isSame(item.kind, here, item.content)) ||
++                (!state.deleted && here == null)
++            if (!isNewer) continue
++
++            val localKey = if (item.content == null) {
++                state?.let { erase(item.kind, it.localKey) }
++                state?.localKey ?: if (item.kind == GROUP) item.id else ""
++            } else {
++                write(item, state?.localKey)
++            }
++            val written = local()[item.kind to localKey]
++            dao.upsert(
++                LibraryState(
++                    item.kind, item.id, localKey, written?.let(::hash) ?: 0, item.changed_at,
++                    deleted = item.content == null, synced = true
++                )
++            )
++        }
++    }
++
++    /**
++     * Send what changed here, then apply what is newer on the server.
++     *
++     * @return whether the server received something
++     */
++    suspend fun sync(): Boolean {
++        val remote = try {
++            Backend.api.getLibrary()
++        } catch (e: HttpException) {
++            // a server older than 1.4
++            if (e.code() != 404) throw e
++            return false
++        }
++        detect(remote)
++
++        val pending = dao.all().filterNot { it.synced }
++        if (pending.isEmpty()) {
++            apply(remote)
++            return false
++        }
++        val content = local()
++        val result = Backend.api.syncLibrary(
++            pending.map {
++                LibraryObject(it.kind, it.id, it.changedAt, if (it.deleted) null else content[it.kind to it.localKey])
++            }
++        )
++        pending.forEach { dao.markSynced(it.kind, it.id, it.changedAt) }
++        apply(result)
++        return true
++    }
++
++    private val VIDEO_ID = Regex("[A-Za-z0-9_-]{11}")
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/SyncStatus.kt b/app/src/main/java/com/github/libretube/fork/SyncStatus.kt
+index 00a79c28a..63a04c726 100644
+--- a/app/src/main/java/com/github/libretube/fork/SyncStatus.kt
++++ b/app/src/main/java/com/github/libretube/fork/SyncStatus.kt
+@@ -77,8 +77,9 @@ private fun FragmentActivity.syncStatus(): Flow<SyncStatus> {
+         database.watchSessionDao().countUnsynced(),
+         database.outboxDao().countPending(),
+         database.manualStateDao().countUnsynced(),
+-        database.subscriptionStateDao().countUnsynced()
+-    ) { sessions, reviews, states, channels -> sessions + reviews + states + channels }
++        database.subscriptionStateDao().countUnsynced(),
++        database.libraryStateDao().countUnsynced()
++    ) { counts -> counts.sum() }
+     val running = WorkManager.getInstance(this)
+         .getWorkInfosForUniqueWorkFlow(BackendSyncWorker.SESSIONS_WORK)
+         .map { works -> works.any { it.state == WorkInfo.State.RUNNING } }
+diff --git a/app/src/main/java/com/github/libretube/fork/WatchSession.kt b/app/src/main/java/com/github/libretube/fork/WatchSession.kt
+index d807feaa2..50a960f41 100644
+--- a/app/src/main/java/com/github/libretube/fork/WatchSession.kt
++++ b/app/src/main/java/com/github/libretube/fork/WatchSession.kt
+@@ -64,12 +64,13 @@ interface WatchSessionDao {
+ /**
+  * Separate from the upstream database, whose schema version belongs to upstream.
+  */
+-@Database(entities = [WatchSession::class, PendingRequest::class, CachedVideo::class, ManualState::class, SubscriptionState::class], version = 4, exportSchema = false)
++@Database(entities = [WatchSession::class, PendingRequest::class, CachedVideo::class, ManualState::class, SubscriptionState::class, LibraryState::class], version = 5, exportSchema = false)
+ abstract class ForkDatabase : RoomDatabase() {
+     abstract fun watchSessionDao(): WatchSessionDao
+     abstract fun outboxDao(): OutboxDao
+     abstract fun manualStateDao(): ManualStateDao
+     abstract fun subscriptionStateDao(): SubscriptionStateDao
++    abstract fun libraryStateDao(): LibraryStateDao
+ 
+     companion object {
+         private val MIGRATION_1_2 = object : Migration(1, 2) {
+@@ -91,9 +92,15 @@ abstract class ForkDatabase : RoomDatabase() {
+             }
+         }
+ 
++        private val MIGRATION_4_5 = object : Migration(4, 5) {
++            override fun migrate(db: SupportSQLiteDatabase) {
++                db.execSQL("CREATE TABLE `libraryState` (`kind` TEXT NOT NULL, `id` TEXT NOT NULL, `localKey` TEXT NOT NULL, `hash` INTEGER NOT NULL, `changedAt` INTEGER NOT NULL, `deleted` INTEGER NOT NULL, `synced` INTEGER NOT NULL, PRIMARY KEY(`kind`, `id`))")
++            }
++        }
++
+         val instance by lazy {
+             Room.databaseBuilder(LibreTubeApp.instance, ForkDatabase::class.java, "fork.db")
+-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
++                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                 .build()
+         }
+     }
+diff --git a/app/src/main/java/com/github/libretube/ui/adapters/SubscriptionGroupsAdapter.kt b/app/src/main/java/com/github/libretube/ui/adapters/SubscriptionGroupsAdapter.kt
+index 679e36131..217bf7da3 100644
+--- a/app/src/main/java/com/github/libretube/ui/adapters/SubscriptionGroupsAdapter.kt
++++ b/app/src/main/java/com/github/libretube/ui/adapters/SubscriptionGroupsAdapter.kt
+@@ -1,5 +1,6 @@
+ package com.github.libretube.ui.adapters
+ 
++import com.github.libretube.fork.Library
+ import android.content.Context
+ import android.view.LayoutInflater
+ import android.view.ViewGroup
+@@ -55,8 +56,9 @@ class SubscriptionGroupsAdapter(
+             .setMessage(R.string.irreversible)
+             .setPositiveButton(R.string.okay) { _, _ ->
+                 CoroutineScope(Dispatchers.IO).launch {
+-                    DatabaseHolder.Database.subscriptionGroupsDao()
+-                        .deleteGroup(groups[position].name)
++                    val name = groups[position].name
++                    DatabaseHolder.Database.subscriptionGroupsDao().deleteGroup(name)
++                    Library.groupDeleted(name)
+ 
+                     groups.removeAt(position)
+                     viewModel.groups.postValue(groups)
+diff --git a/app/src/main/java/com/github/libretube/ui/sheets/AddChannelToGroupSheet.kt b/app/src/main/java/com/github/libretube/ui/sheets/AddChannelToGroupSheet.kt
+index 1543fad96..2730beba6 100644
+--- a/app/src/main/java/com/github/libretube/ui/sheets/AddChannelToGroupSheet.kt
++++ b/app/src/main/java/com/github/libretube/ui/sheets/AddChannelToGroupSheet.kt
+@@ -1,5 +1,6 @@
+ package com.github.libretube.ui.sheets
+ 
++import com.github.libretube.fork.Library
+ import android.os.Bundle
+ import android.view.View
+ import androidx.lifecycle.lifecycleScope
+@@ -51,6 +52,7 @@ class AddChannelToGroupSheet : ExpandedBottomSheet(R.layout.dialog_add_channel_t
+ 
+                     lifecycleScope.launch(Dispatchers.IO) {
+                         subGroupsDao.updateAll(subscriptionGroups)
++                        Library.changed()
+ 
+                         viewModel.groups.postValue(subscriptionGroups)
+ 
+diff --git a/app/src/main/java/com/github/libretube/ui/sheets/ChannelGroupsSheet.kt b/app/src/main/java/com/github/libretube/ui/sheets/ChannelGroupsSheet.kt
+index 4735087e7..f6bea01f0 100644
+--- a/app/src/main/java/com/github/libretube/ui/sheets/ChannelGroupsSheet.kt
++++ b/app/src/main/java/com/github/libretube/ui/sheets/ChannelGroupsSheet.kt
+@@ -1,5 +1,6 @@
+ package com.github.libretube.ui.sheets
+ 
++import com.github.libretube.fork.Library
+ import android.annotation.SuppressLint
+ import android.os.Bundle
+ import android.view.View
+@@ -47,6 +48,7 @@ class ChannelGroupsSheet : ExpandedBottomSheet(R.layout.dialog_subscription_grou
+             CoroutineScope(Dispatchers.IO).launch {
+                 DatabaseHolder.Database.subscriptionGroupsDao()
+                     .updateAll(viewModel.groups.value.orEmpty())
++                Library.changed()
+             }
+             dismiss()
+         }
+diff --git a/app/src/main/java/com/github/libretube/ui/sheets/EditChannelGroupSheet.kt b/app/src/main/java/com/github/libretube/ui/sheets/EditChannelGroupSheet.kt
+index f3a521640..eaccb1f9b 100644
+--- a/app/src/main/java/com/github/libretube/ui/sheets/EditChannelGroupSheet.kt
++++ b/app/src/main/java/com/github/libretube/ui/sheets/EditChannelGroupSheet.kt
+@@ -1,5 +1,6 @@
+ package com.github.libretube.ui.sheets
+ 
++import com.github.libretube.fork.Library
+ import android.os.Bundle
+ import android.view.View
+ import androidx.core.view.isVisible
+@@ -98,6 +99,8 @@ class EditChannelGroupSheet : ExpandedBottomSheet(R.layout.dialog_edit_channel_g
+             // primary key
+             DatabaseHolder.Database.subscriptionGroupsDao().deleteGroup(oldGroupName)
+             DatabaseHolder.Database.subscriptionGroupsDao().createGroup(group)
++            // a group is known by its name: renamed means deleted and created
++            if (oldGroupName != group.name) Library.groupDeleted(oldGroupName) else Library.changed()
+         }
+     }
+ 
+-- 
+2.47.3
+
