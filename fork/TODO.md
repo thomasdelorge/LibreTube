@@ -11,7 +11,7 @@ Ce qui reste à faire dans l'app. Le serveur et le site ont leur liste : [libret
 - **Finir** : supprimer la ligne et la section dans le commit qui règle le point, et citer `T-NN` dans son message. Un numéro ne resert jamais.
 - Un point ajouté n'est pas une autorisation de le faire : un agent ne traite que les points qu'on lui désigne.
 
-Prochain numéro : **T-08**
+Prochain numéro : **T-09**
 
 ## 🗂️ Récap
 
@@ -24,6 +24,7 @@ Prochain numéro : **T-08**
 | T-05 | 🔵 À faire | Faire récupérer le transcript à la lecture | T-07 |
 | T-06 | 🔵 À faire | Envoyer la description à l'ouverture d'une vidéo | T-08 |
 | T-07 | 🔵 À faire | Onglet « Mes avis » avec recherche | T-09 |
+| T-08 | 🔵 À faire | Appliquer les changements faits sur le site | T-12 |
 
 La colonne « Serveur » donne le point lié dans `TODO.md` de `libretube-server`. Chaque changement de l'app : patch dans `fork/`, `REVISION` augmentée (voir [README](README.md)).
 
@@ -72,3 +73,12 @@ Un onglet qui liste les vidéos notées ou commentées, avec miniature, note et 
 
 - Recherche par mot et `#tag`, facile à atteindre. Un appui ouvre la vidéo, au moment du commentaire s'il en a un.
 - Demande d'abord la route côté serveur (T-09 là-bas). À prévoir : quoi montrer hors ligne.
+
+## T-08 — Changements faits sur le site
+
+Une vidéo marquée comme vue, masquée ou rétablie sur le site doit l'être aussi dans l'app.
+
+- Aujourd'hui l'app ne fait qu'envoyer son historique : elle devra aussi lire les changements du serveur, à l'ouverture puis avec la synchronisation périodique (T-02). Route à faire d'abord côté serveur (T-12 là-bas).
+- L'app déduit l'état des lectures mesurées et de la position (`WatchState`, patch `0003`) : le choix fait à la main doit l'emporter.
+- Le changement le plus récent gagne, et une action faite hors ligne sur le téléphone n'est pas perdue.
+- Fini quand : masquer sur le site masque dans l'app sans passer par les réglages.
