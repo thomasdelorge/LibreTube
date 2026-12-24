@@ -497,7 +497,7 @@ index 9b498494c..94af99ab9 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -3,4 +3,17 @@
-     <string name="fork_state_started">Commencée</string>
+     <string name="fork_state_started">En cours</string>
      <string name="fork_state_seen">Vue</string>
      <string name="fork_state_hidden">Masquée</string>
 +    <string name="fork_backend">Serveur personnel</string>
@@ -519,7 +519,7 @@ index 2e8a265de..ebfff67b2 100644
 --- a/app/src/main/res/values/fork_strings.xml
 +++ b/app/src/main/res/values/fork_strings.xml
 @@ -3,4 +3,17 @@
-     <string name="fork_state_started">Started</string>
+     <string name="fork_state_started">In progress</string>
      <string name="fork_state_seen">Watched</string>
      <string name="fork_state_hidden">Hidden</string>
 +    <string name="fork_backend">Personal server</string>
