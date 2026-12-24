@@ -1,0 +1,34 @@
+# 🩹 Patchs du fork
+
+Ce fork suit [LibreTube](https://github.com/libre-tube/LibreTube) : la dernière version officielle, plus les patchs de ce dossier. Rien d'autre n'est modifié dans l'app.
+
+| Patch | Ajout | Serveur requis |
+| --- | --- | --- |
+| `0001` | Âge maximal des vidéos du flux | non |
+| `0002` | Balayer une vidéo pour la marquer comme vue | non |
+| `0003` | Historique : lectures datées, temps passé, états Vue, En cours et Masquée | non |
+| `0004` | Sauvegarde quotidienne et envoi des lectures | oui |
+| `0005` | « Mon avis » : note et commentaires, avec ou sans moment de la vidéo | oui |
+| `0006` | Transcript et résumé | oui |
+| `0007` | Avis et commentaires gardés hors ligne | oui |
+
+Le serveur est un projet à part, `thomasdelorge/libretube-server`. Son README contient la table de compatibilité avec les versions de l'app.
+
+## 🚀 Publier
+
+`fork-release.yml` tourne chaque jour. Il prend le dernier tag officiel, applique les patchs et publie `vX.Y-fork.N`, où `N` est le contenu de `REVISION`.
+
+- **Nouvelle version de LibreTube** : rien à faire si les patchs s'appliquent.
+- **Patch modifié** : augmenter `REVISION`, puis lancer le workflow ou attendre le lendemain.
+- **Route du serveur ajoutée ou changée** : mettre à jour la table de compatibilité et `tests/test_contract.py` dans le dépôt du serveur.
+
+## 🔧 Reprendre un patch en conflit
+
+```sh
+git worktree add ../LibreTube-src vX.Y   # le nouveau tag officiel
+cd ../LibreTube-src
+git am -3 ../LibreTube/fork/*.patch      # corriger, git add, git am --continue
+git format-patch --zero-commit -N vX.Y -o /tmp/patches
+```
+
+Remplacer ensuite les fichiers de `fork/` en gardant leurs noms, puis vérifier avec `./gradlew assembleDebug`.
