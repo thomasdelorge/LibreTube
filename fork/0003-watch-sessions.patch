@@ -595,7 +595,7 @@ index 000000000..9b498494c
 @@ -0,0 +1,6 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<resources>
-+    <string name="fork_state_started">Commencée</string>
++    <string name="fork_state_started">En cours</string>
 +    <string name="fork_state_seen">Vue</string>
 +    <string name="fork_state_hidden">Masquée</string>
 +</resources>
@@ -607,7 +607,7 @@ index 000000000..2e8a265de
 @@ -0,0 +1,6 @@
 +<?xml version="1.0" encoding="utf-8"?>
 +<resources>
-+    <string name="fork_state_started">Started</string>
++    <string name="fork_state_started">In progress</string>
 +    <string name="fork_state_seen">Watched</string>
 +    <string name="fork_state_hidden">Hidden</string>
 +</resources>
