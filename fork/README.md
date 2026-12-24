@@ -15,6 +15,7 @@ Ce fork suit [LibreTube](https://github.com/libre-tube/LibreTube) : la dernière
 | `0009` | Icône d'état de synchronisation en haut à droite | oui |
 | `0010` | Transcript et description à la lecture, avis proposé à la fin | oui, 1.2 |
 | `0011` | Icônes transcript et résumé dans l'historique, modèle de résumé du serveur, onglet « Mes avis » | oui, 1.2 |
+| `0012` | Abonnements synchronisés avec le serveur dans les deux sens, envoi du flux | oui, 1.4 |
 
 Le serveur est un projet à part, `thomasdelorge/libretube-server`. Son README contient la table de compatibilité avec les versions de l'app.
 

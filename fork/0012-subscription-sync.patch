@@ -1,0 +1,340 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 24 Dec 2026 16:16:11 +0100
+Subject: [PATCH] feat: sync subscriptions and send their feed to the personal
+ server
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../libretube/api/SubscriptionHelper.kt       |   3 +
+ .../java/com/github/libretube/fork/Backend.kt |   6 +
+ .../libretube/fork/BackendSyncWorker.kt       |   2 +
+ .../github/libretube/fork/Subscriptions.kt    | 190 ++++++++++++++++++
+ .../com/github/libretube/fork/SyncStatus.kt   |   5 +-
+ .../com/github/libretube/fork/WatchSession.kt |  11 +-
+ .../ui/extensions/SetupSubscriptionButton.kt  |   3 +
+ 7 files changed, 216 insertions(+), 4 deletions(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/Subscriptions.kt
+
+diff --git a/app/src/main/java/com/github/libretube/api/SubscriptionHelper.kt b/app/src/main/java/com/github/libretube/api/SubscriptionHelper.kt
+index cec4ca04f..34f8ee709 100644
+--- a/app/src/main/java/com/github/libretube/api/SubscriptionHelper.kt
++++ b/app/src/main/java/com/github/libretube/api/SubscriptionHelper.kt
+@@ -3,6 +3,7 @@ package com.github.libretube.api
+ import com.github.libretube.api.obj.Subscription
+ import com.github.libretube.constants.PreferenceKeys
+ import com.github.libretube.db.obj.SubscriptionsFeedItem
++import com.github.libretube.fork.Subscriptions
+ import com.github.libretube.helpers.PreferenceHelper
+ import com.github.libretube.repo.AccountSubscriptionsRepository
+ import com.github.libretube.repo.FeedProgress
+@@ -59,6 +60,8 @@ object SubscriptionHelper {
+     suspend fun getSubscriptionChannelIds() = subscriptionsRepository.getSubscriptionChannelIds()
+     suspend fun getFeed(forceRefresh: Boolean, onProgressUpdate: (FeedProgress) -> Unit = {}) =
+         feedRepository.getFeed(forceRefresh, onProgressUpdate)
++            // the server only gets the feed from the app
++            .also { Subscriptions.onFeedLoaded() }
+ 
+     suspend fun submitFeedItemChange(feedItem: SubscriptionsFeedItem) =
+         feedRepository.submitFeedItemChange(feedItem)
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index fde75655b..b8b49ee87 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -101,6 +101,12 @@ interface BackendApi {
+     @PUT("api/videos/{id}/state")
+     suspend fun putState(@Path("id") videoId: String, @Body state: StateUpload)
+ 
++    @POST("api/subscriptions")
++    suspend fun syncSubscriptions(@Body changes: List<SubscriptionItem>): List<SubscriptionItem>
++
++    @POST("api/feed")
++    suspend fun uploadFeed(@Body videos: List<FeedUpload>)
++
+     @GET("api/states")
+     suspend fun getStates(): List<RemoteState>
+ 
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+index d93231290..827f48f1e 100644
+--- a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
++++ b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+@@ -100,6 +100,8 @@ class BackendSyncWorker(context: Context, parameters: WorkerParameters) :
+                 Outbox::flush,
+                 ::uploadSessions,
+                 SiteStates::sync,
++                Subscriptions::sync,
++                Subscriptions::sendFeed,
+                 ::syncBadges,
+                 if (withBackup) suspend { uploadBackup(); true } else null
+             )
+diff --git a/app/src/main/java/com/github/libretube/fork/Subscriptions.kt b/app/src/main/java/com/github/libretube/fork/Subscriptions.kt
+new file mode 100644
+index 000000000..689309a83
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/Subscriptions.kt
+@@ -0,0 +1,190 @@
++package com.github.libretube.fork
++
++import androidx.core.content.edit
++import androidx.room.Dao
++import androidx.room.Entity
++import androidx.room.PrimaryKey
++import androidx.room.Query
++import androidx.room.Upsert
++import com.github.libretube.api.SubscriptionHelper
++import com.github.libretube.db.DatabaseHolder.Database
++import com.github.libretube.extensions.toID
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.withContext
++import kotlinx.serialization.Serializable
++import retrofit2.HttpException
++
++/**
++ * The last change of one subscription, made here or on the site. The most recent one wins.
++ *
++ * @param changedAt 0 for a channel found on the phone without a known date
++ */
++@Entity(tableName = "subscriptionState")
++data class SubscriptionState(
++    @PrimaryKey val channelId: String,
++    val subscribed: Boolean,
++    val changedAt: Long,
++    val synced: Boolean = false
++)
++
++@Dao
++interface SubscriptionStateDao {
++    @Upsert
++    suspend fun upsert(state: SubscriptionState)
++
++    @Query("SELECT * FROM subscriptionState WHERE channelId = :channelId")
++    suspend fun find(channelId: String): SubscriptionState?
++
++    @Query("SELECT * FROM subscriptionState")
++    suspend fun all(): List<SubscriptionState>
++
++    @Query("SELECT * FROM subscriptionState WHERE synced = 0")
++    suspend fun unsynced(): List<SubscriptionState>
++
++    @Query("SELECT COUNT(*) FROM subscriptionState WHERE synced = 0")
++    fun countUnsynced(): Flow<Int>
++
++    @Query("UPDATE subscriptionState SET synced = 1 WHERE channelId = :channelId AND changedAt = :changedAt")
++    suspend fun markSynced(channelId: String, changedAt: Long)
++}
++
++@Serializable
++data class SubscriptionItem(
++    val channel_id: String,
++    val name: String?,
++    val avatar: String?,
++    val verified: Boolean,
++    val subscribed: Boolean,
++    val changed_at: Long
++)
++
++@Serializable
++data class FeedUpload(
++    val video_id: String,
++    val channel_id: String,
++    val title: String?,
++    val channel: String?,
++    val duration_s: Long?,
++    val uploaded: Long,
++    val is_short: Boolean
++)
++
++object Subscriptions {
++    private const val SENT_FEED = "sent_feed"
++    private val CHANNEL_ID = Regex("UC[A-Za-z0-9_-]{22}")
++    private val dao get() = ForkDatabase.instance.subscriptionStateDao()
++
++    /**
++     * A choice made with the subscribe button. Only this removes a subscription from the server, so
++     * an empty or restored list never does.
++     */
++    suspend fun record(channelId: String, subscribed: Boolean) = withContext(Dispatchers.IO) {
++        dao.upsert(SubscriptionState(channelId, subscribed, System.currentTimeMillis()))
++        BackendSyncWorker.schedule()
++    }
++
++    /**
++     * Send what changed here, then apply what is newer on the server.
++     *
++     * @return whether the server received something
++     */
++    suspend fun sync(): Boolean {
++        val here = SubscriptionHelper.getSubscriptionChannelIds().map { it.toID() }
++            .filter(CHANNEL_ID::matches).toSet()
++        val known = dao.all().associateBy { it.channelId }
++        for (channelId in here) {
++            val state = known[channelId]
++            if (state == null) {
++                dao.upsert(SubscriptionState(channelId, true, 0))
++            } else if (!state.subscribed) {
++                // imported again since it was removed
++                dao.upsert(SubscriptionState(channelId, true, System.currentTimeMillis()))
++            }
++        }
++
++        val pending = dao.unsynced()
++        val details = if (pending.none { it.subscribed }) {
++            emptyMap()
++        } else {
++            SubscriptionHelper.getSubscriptions().associateBy { it.url.toID() }
++        }
++        val remote = try {
++            Backend.api.syncSubscriptions(
++                pending.map {
++                    val channel = details[it.channelId]
++                    SubscriptionItem(
++                        channel_id = it.channelId,
++                        name = channel?.name?.ifBlank { null },
++                        avatar = channel?.avatar,
++                        verified = channel?.verified == true,
++                        subscribed = it.subscribed,
++                        changed_at = it.changedAt
++                    )
++                }
++            )
++        } catch (e: HttpException) {
++            // a server older than 1.4
++            if (e.code() != 404) throw e
++            return false
++        }
++        pending.forEach { dao.markSynced(it.channelId, it.changedAt) }
++
++        for (item in remote) {
++            if (item.changed_at <= (dao.find(item.channel_id)?.changedAt ?: -1)) continue
++            if (item.subscribed && item.channel_id !in here) {
++                SubscriptionHelper.subscribe(
++                    item.channel_id, item.name ?: item.channel_id, item.avatar, item.verified
++                )
++            } else if (!item.subscribed && item.channel_id in here) {
++                SubscriptionHelper.unsubscribe(item.channel_id)
++            }
++            dao.upsert(SubscriptionState(item.channel_id, item.subscribed, item.changed_at, synced = true))
++        }
++        return true
++    }
++
++    private suspend fun feed() = Database.feedDao().getAll().mapNotNull {
++        val channelId = it.uploaderUrl?.toID()?.takeIf(CHANNEL_ID::matches) ?: return@mapNotNull null
++        FeedUpload(
++            video_id = it.videoId.toID(),
++            channel_id = channelId,
++            title = it.title,
++            channel = it.uploaderName,
++            duration_s = it.duration?.takeIf { seconds -> seconds > 0 },
++            uploaded = it.uploaded.coerceAtLeast(-1),
++            is_short = it.isShort
++        )
++    }
++
++    // the address too: another server has not received anything yet
++    private fun mark(videos: List<FeedUpload>) = "${Backend.prefs.getString(Backend.URL, "")} ${videos.hashCode()}"
++
++    private fun isNew(videos: List<FeedUpload>) =
++        videos.isNotEmpty() && Backend.prefs.getString(SENT_FEED, null) != mark(videos)
++
++    /**
++     * To call after the feed was loaded: sends it if the server does not have it.
++     */
++    suspend fun onFeedLoaded() = withContext(Dispatchers.IO) {
++        if (Backend.isConfigured && isNew(feed())) BackendSyncWorker.schedule()
++    }
++
++    /**
++     * Send the feed of the subscriptions, when it changed since the last time.
++     */
++    suspend fun sendFeed(): Boolean {
++        val videos = feed()
++        if (!isNew(videos)) return false
++
++        try {
++            videos.chunked(500).forEach { Backend.api.uploadFeed(it) }
++        } catch (e: HttpException) {
++            // a server older than 1.4
++            if (e.code() != 404) throw e
++            return false
++        }
++        Backend.prefs.edit { putString(SENT_FEED, mark(videos)) }
++        return true
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/SyncStatus.kt b/app/src/main/java/com/github/libretube/fork/SyncStatus.kt
+index aaaddb0b2..00a79c28a 100644
+--- a/app/src/main/java/com/github/libretube/fork/SyncStatus.kt
++++ b/app/src/main/java/com/github/libretube/fork/SyncStatus.kt
+@@ -76,8 +76,9 @@ private fun FragmentActivity.syncStatus(): Flow<SyncStatus> {
+     val pending = combine(
+         database.watchSessionDao().countUnsynced(),
+         database.outboxDao().countPending(),
+-        database.manualStateDao().countUnsynced()
+-    ) { sessions, reviews, states -> sessions + reviews + states }
++        database.manualStateDao().countUnsynced(),
++        database.subscriptionStateDao().countUnsynced()
++    ) { sessions, reviews, states, channels -> sessions + reviews + states + channels }
+     val running = WorkManager.getInstance(this)
+         .getWorkInfosForUniqueWorkFlow(BackendSyncWorker.SESSIONS_WORK)
+         .map { works -> works.any { it.state == WorkInfo.State.RUNNING } }
+diff --git a/app/src/main/java/com/github/libretube/fork/WatchSession.kt b/app/src/main/java/com/github/libretube/fork/WatchSession.kt
+index 1b37bb66c..d807feaa2 100644
+--- a/app/src/main/java/com/github/libretube/fork/WatchSession.kt
++++ b/app/src/main/java/com/github/libretube/fork/WatchSession.kt
+@@ -64,11 +64,12 @@ interface WatchSessionDao {
+ /**
+  * Separate from the upstream database, whose schema version belongs to upstream.
+  */
+-@Database(entities = [WatchSession::class, PendingRequest::class, CachedVideo::class, ManualState::class], version = 3, exportSchema = false)
++@Database(entities = [WatchSession::class, PendingRequest::class, CachedVideo::class, ManualState::class, SubscriptionState::class], version = 4, exportSchema = false)
+ abstract class ForkDatabase : RoomDatabase() {
+     abstract fun watchSessionDao(): WatchSessionDao
+     abstract fun outboxDao(): OutboxDao
+     abstract fun manualStateDao(): ManualStateDao
++    abstract fun subscriptionStateDao(): SubscriptionStateDao
+ 
+     companion object {
+         private val MIGRATION_1_2 = object : Migration(1, 2) {
+@@ -84,9 +85,15 @@ abstract class ForkDatabase : RoomDatabase() {
+             }
+         }
+ 
++        private val MIGRATION_3_4 = object : Migration(3, 4) {
++            override fun migrate(db: SupportSQLiteDatabase) {
++                db.execSQL("CREATE TABLE `subscriptionState` (`channelId` TEXT NOT NULL, `subscribed` INTEGER NOT NULL, `changedAt` INTEGER NOT NULL, `synced` INTEGER NOT NULL, PRIMARY KEY(`channelId`))")
++            }
++        }
++
+         val instance by lazy {
+             Room.databaseBuilder(LibreTubeApp.instance, ForkDatabase::class.java, "fork.db")
+-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
++                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                 .build()
+         }
+     }
+diff --git a/app/src/main/java/com/github/libretube/ui/extensions/SetupSubscriptionButton.kt b/app/src/main/java/com/github/libretube/ui/extensions/SetupSubscriptionButton.kt
+index 8dcb55042..74f991d05 100644
+--- a/app/src/main/java/com/github/libretube/ui/extensions/SetupSubscriptionButton.kt
++++ b/app/src/main/java/com/github/libretube/ui/extensions/SetupSubscriptionButton.kt
+@@ -5,6 +5,8 @@ import androidx.core.view.isVisible
+ import com.github.libretube.R
+ import com.github.libretube.api.SubscriptionHelper
+ import com.github.libretube.constants.PreferenceKeys
++import com.github.libretube.extensions.toID
++import com.github.libretube.fork.Subscriptions
+ import com.github.libretube.helpers.PreferenceHelper
+ import com.google.android.material.button.MaterialButton
+ import com.google.android.material.snackbar.Snackbar
+@@ -61,6 +63,7 @@ fun TextView.setupSubscriptionButton(
+                 )
+             else
+                 SubscriptionHelper.unsubscribe(channelId)
++            Subscriptions.record(channelId.toID(), subscribe)
+         }
+         subscribed = subscribe
+ 
+-- 
+2.47.3
+
