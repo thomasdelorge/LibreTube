@@ -126,7 +126,17 @@ def describe(backup: dict) -> dict:
         if (key := _text(item.get("key")))
     )
     searches = [query for item in _dicts(backup.get("searchHistory")) if (query := _text(item.get("query")))]
+    avatars = {
+        item.get(name): avatar
+        for key, name, field in (
+            ("watchHistory", "uploader", "uploaderAvatar"),
+            ("subscriptions", "name", "avatar"),
+        )
+        for item in _dicts(backup.get(key))
+        if _text(item.get(name)) and (avatar := _text(item.get(field)))
+    }
     return {
+        "avatars": avatars,
         "subscriptions": sorted(subscriptions, key=lambda item: item["name"].casefold()),
         "groups": [{"name": group["name"], "count": len(group["ids"])} for group in groups],
         "playlists": playlists,

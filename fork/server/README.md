@@ -24,14 +24,14 @@ Réglages, « Sauvegarde et restauration », « Serveur personnel » : adresse, 
 - Serveur injoignable : avis et commentaires restent sur le téléphone et partent à son retour.
 - Historique de l'app :
   - **Vue** : lue jusqu'au bout (75 % au moins, et moins de 60 s restantes) ;
-  - **Commencée** : lue en partie ;
+  - **En cours** : lue en partie ;
   - **Masquée** : marquée comme vue sans lecture.
 
 ## Le site
 
 - **Journal** : calendrier, temps passé, chaînes les plus regardées.
-- **Historique** : miniature grisée avec un œil = masquée, barre verte pleine = vue, barre rouge = commencée, au bon pourcentage.
-- **Chaînes** : part de vidéos vues, commencées et masquées, temps mesuré par l'app, et contenu lu estimé avec les positions (compte aussi l'ancien historique).
+- **Historique** : miniature grisée avec un œil barré = masquée, barre verte pleine = vue, barre rouge = en cours, au bon pourcentage.
+- **Chaînes** : part de vidéos vues, en cours et masquées, temps mesuré par l'app, et contenu lu estimé avec les positions (compte aussi l'ancien historique).
 - **Vidéo** : lecteur, avis et commentaires, chapitres, résumé, transcript. Un moment cliqué lance le lecteur à cet endroit.
 - **Sauvegardes** : contenu de chaque sauvegarde (abonnements, groupes, playlists, réglages) et téléchargement. Les réglages qui ressemblent à un secret sont masqués.
 

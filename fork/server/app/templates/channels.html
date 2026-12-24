@@ -16,7 +16,7 @@
 <ul class="cards">
   {% for row in rows %}
   <li class="card">
-    <h2><a href="/history?channel={{ row.channel | urlencode }}">{{ row.channel }}</a>{% if row.channel in names %} <span class="tag">Abonné</span>{% endif %}</h2>
+    <div class="head">{{ ui.avatar(avatars.get(row.channel), row.channel) }}<h2><a href="/history?channel={{ row.channel | urlencode }}">{{ row.channel }}</a>{% if row.channel in names %} <span class="tag">Abonné</span>{% endif %}</h2></div>
     {{ ui.channel_stats(row) }}
   </li>
   {% endfor %}

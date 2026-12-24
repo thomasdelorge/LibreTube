@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_macros.html" as ui with context %}
 {% block title %}Sauvegarde{% endblock %}
 {% block main %}
 <p><a href="/backups">Toutes les sauvegardes</a></p>
@@ -19,7 +20,7 @@
   <ul class="cards small-cards">
     {% for item in subscriptions %}{% set row = watched.get(item.name) %}
     <li class="card channel">
-      {% if item.avatar %}<img src="{{ item.avatar }}" alt="" width="48" height="48" loading="lazy">{% else %}<span class="avatar"></span>{% endif %}
+      {{ ui.avatar(item.avatar, item.name) }}
       <div>
         <h3><a href="https://www.youtube.com/channel/{{ item.id }}" rel="noreferrer">{{ item.name }}</a></h3>
         <p>{% if row %}<a href="/history?channel={{ item.name | urlencode }}">{{ row.videos }} vidéo{{ "s" if row.videos > 1 }}</a>, {{ (100 * row.seen / row.videos) | round | int }} % vues{% else %}<span class="muted">Jamais regardée</span>{% endif %}</p>

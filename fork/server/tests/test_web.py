@@ -156,7 +156,15 @@ def test_player_is_loaded_on_demand(browser):
 def test_backup_page_lists_its_content(browser):
     channel = "UC" + "a" * 22
     backup = {
-        "watchHistory": [{"videoId": A, "title": "Vue", "uploader": "Suivie", "duration": 600}],
+        "watchHistory": [
+            {
+                "videoId": A,
+                "title": "Vue",
+                "uploader": "Suivie",
+                "uploaderAvatar": "https://yt3.ggpht.com/a",
+                "duration": 600,
+            }
+        ],
         "watchPositions": [{"videoId": A, "position": 590_000}],
         "subscriptions": [
             {"channelId": channel, "name": "Suivie", "url": "javascript:alert(1)", "avatar": None},
@@ -185,7 +193,9 @@ def test_backup_page_lists_its_content(browser):
         assert text in page, text
     for text in ("javascript:", "SECRET", "Mauvaise"):
         assert text not in page, text
-    assert ">Abonné<" in browser.get("/channels?subscribed=1").text
+    page = browser.get("/channels?subscribed=1").text
+    assert ">Abonné<" in page
+    assert 'src="https://yt3.ggpht.com/a"' in page
 
 
 def test_first_version_notes_become_comments(tmp_path, monkeypatch):

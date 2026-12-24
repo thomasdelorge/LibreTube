@@ -1,6 +1,8 @@
+{% macro avatar(url, name) %}{% if url %}<img class="avatar" src="{{ url }}" alt="" width="48" height="48" loading="lazy">{% else %}<span class="avatar" aria-hidden="true">{{ name[:1] | upper }}</span>{% endif %}{% endmacro %}
+
 {% macro thumb(video) %}<span class="thumb {{ video.state }}">
   <img src="https://i.ytimg.com/vi/{{ video.id }}/mqdefault.jpg" alt="" width="320" height="180" loading="lazy">
-  {% if video.state == "hidden" %}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5C6.5 5 2.7 9.3 1.5 12c1.2 2.7 5 7 10.5 7s9.3-4.3 10.5-7C21.3 9.3 17.5 5 12 5Zm0 11.5a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9Zm0-2.2a2.3 2.3 0 1 0 0-4.6 2.3 2.3 0 0 0 0 4.6Z"/></svg>
+  {% if video.state == "hidden" %}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5C6.5 5 2.7 9.3 1.5 12c1.2 2.7 5 7 10.5 7s9.3-4.3 10.5-7C21.3 9.3 17.5 5 12 5Zm0 11.5a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9Zm0-2.2a2.3 2.3 0 1 0 0-4.6 2.3 2.3 0 0 0 0 4.6Z"/><path d="M4 3 20 21" stroke="#222" stroke-width="5"/><path d="M4 3 20 21" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg>
   {% elif video.state != "unplayed" %}<progress max="100" value="{{ 100 if video.state == 'seen' else [video.progress, 2] | max }}" aria-hidden="true"></progress>{% endif %}
 </span>{% endmacro %}
 
@@ -11,7 +13,7 @@
 <svg class="split" viewBox="0 0 100 1" preserveAspectRatio="none" aria-hidden="true"><rect class="seen" width="{{ seen }}" height="1"/><rect class="started" x="{{ seen }}" width="{{ started }}" height="1"/><rect class="hidden" x="{{ seen + started }}" width="{{ hidden }}" height="1"/></svg>
 <p class="shares">
   <span class="seen">{{ seen | round | int }} % vues</span>
-  <span class="started">{{ started | round | int }} % commencées</span>
+  <span class="started">{{ started | round | int }} % en cours</span>
   <span class="hidden">{{ hidden | round | int }} % masquées</span>
 </p>
 <dl class="facts">

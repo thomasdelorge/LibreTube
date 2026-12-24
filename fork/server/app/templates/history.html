@@ -2,7 +2,7 @@
 {% import "_macros.html" as ui with context %}
 {% block title %}Historique{% endblock %}
 {% block main %}
-<h1>{% if day %}{{ day | long_date | capitalize }}{% elif channel %}{{ channel }}{% else %}Historique{% endif %}</h1>
+<h1{% if channel and not day %} class="head"{% endif %}>{% if day %}{{ day | long_date | capitalize }}{% elif channel %}{{ ui.avatar(avatar, channel) }}<span>{{ channel }}</span>{% else %}Historique{% endif %}</h1>
 {% if stats %}<section class="card" aria-label="Statistiques de la chaîne">{{ ui.channel_stats(stats) }}</section>{% endif %}
 <form class="filters" method="get" action="/history">
   {% if day %}<input type="hidden" name="day" value="{{ day }}">{% endif %}

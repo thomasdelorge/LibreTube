@@ -124,7 +124,8 @@ button.quiet { margin-top: 3rem; background: none; color: var(--accent); border:
 dl.facts { gap: .5rem 1.5rem; } dl.facts dt { font-size: .8125rem; color: var(--muted); } dl.facts dd { margin: 0; font-weight: 700; }
 dl.facts dd .muted { font-weight: 400; }
 .channel { display: flex; gap: .75rem; padding: .75rem; }
-.channel img, .avatar { flex: none; width: 48px; height: 48px; border-radius: 50%; background: var(--l0); }
+.avatar { flex: none; display: grid; place-items: center; width: 48px; height: 48px; border-radius: 50%; background: var(--l0); font-size: 1.25rem; font-weight: 700; }
+.head { display: flex; align-items: center; gap: .75rem; margin-bottom: .75rem; } .card .head h2 { margin: 0; min-width: 0; }
 .channel div { min-width: 0; } .channel h3 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; } .channel :is(h3, p) a, .card h2 a, .comment .time { display: inline-block; min-height: 24px; } .channel p { margin: .15rem 0 0; font-size: .9375rem; }
 details.card { padding-block: .25rem; margin-bottom: .75rem; }
 details.card > summary { font-weight: 700; } details.card .muted { font-weight: 400; }

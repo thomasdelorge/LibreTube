@@ -125,6 +125,7 @@ def history(
         "query": urlencode({k: v for k, v in (filters | {"day": day}).items() if v}),
         "day": chosen_day,
         "stats": next(iter(stats.channels(db, name=channel)), None) if channel else None,
+        "avatar": backups.latest()["avatars"].get(channel) if channel else None,
     }
     return templates.TemplateResponse(request, "history.html", context)
 
@@ -134,7 +135,8 @@ def channels(
     request: Request, db: Db, q: str = "", sort: str = "videos", subscribed: bool = False, full: bool = False
 ) -> HTMLResponse:
     # the history only knows the names, so a renamed channel is not recognised
-    names = {item["name"] for item in backups.latest()["subscriptions"]}
+    backup = backups.latest()
+    names = {item["name"] for item in backup["subscriptions"]}
     rows = [
         row
         for row in stats.channels(db, sort=sort, text=q.strip())
@@ -145,6 +147,7 @@ def channels(
         "total": len(rows),
         "query": urlencode({"q": q, "sort": sort, "subscribed": int(subscribed), "full": 1}),
         "names": names,
+        "avatars": backup["avatars"],
         "q": q,
         "sort": sort,
         "subscribed": subscribed,

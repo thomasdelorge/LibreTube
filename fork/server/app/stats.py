@@ -10,7 +10,7 @@ from .db import MARKED
 
 RATINGS = {1: "😡", 2: "😕", 3: "😐", 4: "🙂", 5: "🤩"}
 RATING_NAMES = {1: "Nul", 2: "Bof", 3: "Moyen", 4: "Bien", 5: "Excellent"}
-STATES = {"seen": "Vue", "started": "Commencée", "hidden": "Masquée", "unplayed": "Non lue"}
+STATES = {"seen": "Vue", "started": "En cours", "hidden": "Masquée", "unplayed": "Non lue"}
 PAGE_SIZE = 50
 
 # Same rule as the app: 75 % played and less than 60 s left. A live stream has no duration and is never finished.
