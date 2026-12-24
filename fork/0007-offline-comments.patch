@@ -1,0 +1,1542 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 24 Dec 2026 10:58:11 +0100
+Subject: [PATCH] feat(player): keep ratings and comments until the server has
+ them
+
+Timed notes and the review comment become one list of comments, with or without a moment of the video. Changes are saved on the phone first, then sent in order when the server can be reached.
+Show the sections of the new summaries.
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../java/com/github/libretube/fork/Backend.kt |  47 +-
+ .../github/libretube/fork/BackendSettings.kt  |  13 +-
+ .../libretube/fork/BackendSyncWorker.kt       |  60 ++-
+ .../com/github/libretube/fork/NotesSheet.kt   | 413 ++++++++++--------
+ .../java/com/github/libretube/fork/Outbox.kt  | 161 +++++++
+ .../com/github/libretube/fork/WatchSession.kt |  16 +-
+ .../libretube/ui/activities/MainActivity.kt   |   6 +
+ .../main/res/layout-land/fragment_player.xml  |   2 +-
+ app/src/main/res/layout/fork_notes_sheet.xml  | 101 ++---
+ app/src/main/res/layout/fork_rating_item.xml  |  37 ++
+ app/src/main/res/layout/fork_timed_row.xml    |  31 +-
+ app/src/main/res/layout/fragment_player.xml   |   2 +-
+ app/src/main/res/values-fr/fork_strings.xml   |  37 +-
+ app/src/main/res/values/fork_dimens.xml       |   5 +
+ app/src/main/res/values/fork_strings.xml      |  37 +-
+ .../com/github/libretube/fork/OutboxTest.kt   |  37 ++
+ 16 files changed, 692 insertions(+), 313 deletions(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/Outbox.kt
+ create mode 100644 app/src/main/res/layout/fork_rating_item.xml
+ create mode 100644 app/src/main/res/values/fork_dimens.xml
+ create mode 100644 app/src/test/java/com/github/libretube/fork/OutboxTest.kt
+
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index 8bbedbefc..58f38a35c 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -20,6 +20,7 @@ import retrofit2.http.GET
+ import retrofit2.http.POST
+ import retrofit2.http.PUT
+ import retrofit2.http.Path
++import retrofit2.http.Url
+ import java.io.IOException
+ import java.util.concurrent.TimeUnit
+ 
+@@ -35,22 +36,31 @@ data class ViewUpload(
+     val max_position_ms: Long
+ )
+ 
++/**
++ * @param position_s the moment of the video, or null for a comment about the whole video
++ */
+ @Serializable
+-data class TimedNote(val id: String, val position_s: Long, val text: String)
++data class Comment(val id: String, val position_s: Long?, val text: String, val created_at: Long)
+ 
+ @Serializable
+ data class VideoState(
+     val rating: Int? = null,
+-    val comment: String = "",
+-    val notes: List<TimedNote> = emptyList(),
++    val comments: List<Comment> = emptyList(),
+     val summary: VideoSummary? = null
+ )
+ 
+ @Serializable
+-data class TimedText(val start: Long, val text: String)
++data class TimedText(val start: Long, val text: String, val title: String = "")
+ 
+ @Serializable
+-data class VideoSummary(val model: String, val summary: String, val points: List<TimedText>)
++data class VideoSummary(
++    val model: String,
++    val summary: String,
++    val points: List<TimedText> = emptyList(),
++    val arguments: List<String> = emptyList(),
++    val facts: List<String> = emptyList(),
++    val conclusion: String = ""
++)
+ 
+ @Serializable
+ data class SummaryRequest(
+@@ -61,21 +71,21 @@ data class SummaryRequest(
+ )
+ 
+ @Serializable
+-data class ReviewUpload(
++data class RatingUpload(
+     val title: String?,
+     val channel: String?,
+     val duration_s: Long?,
+-    val rating: Int?,
+-    val comment: String
++    val rating: Int?
+ )
+ 
+ @Serializable
+-data class NoteUpload(
++data class CommentUpload(
+     val title: String?,
+     val channel: String?,
+     val duration_s: Long?,
+-    val position_s: Long,
+-    val text: String
++    val position_s: Long?,
++    val text: String,
++    val created_at: Long
+ )
+ 
+ interface BackendApi {
+@@ -88,18 +98,11 @@ interface BackendApi {
+     @GET("api/videos/{id}")
+     suspend fun getVideo(@Path("id") videoId: String): VideoState
+ 
+-    @PUT("api/videos/{id}/review")
+-    suspend fun saveReview(@Path("id") videoId: String, @Body review: ReviewUpload)
+-
+-    @PUT("api/videos/{id}/notes/{note}")
+-    suspend fun saveNote(
+-        @Path("id") videoId: String,
+-        @Path("note") noteId: String,
+-        @Body note: NoteUpload
+-    )
++    @PUT
++    suspend fun put(@Url path: String, @Body body: RequestBody)
+ 
+-    @DELETE("api/videos/{id}/notes/{note}")
+-    suspend fun deleteNote(@Path("id") videoId: String, @Path("note") noteId: String)
++    @DELETE
++    suspend fun delete(@Url path: String)
+ 
+     @GET("api/videos/{id}/transcript")
+     suspend fun getTranscript(@Path("id") videoId: String): List<TimedText>
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSettings.kt b/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+index 968055b01..1a284df49 100644
+--- a/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
++++ b/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+@@ -24,6 +24,8 @@ fun PreferenceFragmentCompat.setupBackendSettings() {
+     val model = findPreference<EditTextPreference>("fork_summary_model") ?: return
+     val backupNow = findPreference<Preference>("fork_backup_now") ?: return
+ 
++    var pendingCount = 0
++
+     fun showStatus() {
+         val error = Backend.prefs.getString(Backend.LAST_ERROR, null)
+         val lastBackup = Backend.prefs.getLong(Backend.LAST_BACKUP, 0)
+@@ -31,6 +33,8 @@ fun PreferenceFragmentCompat.setupBackendSettings() {
+         backupNow.summary = listOfNotNull(
+             if (lastBackup == 0L) getString(R.string.fork_no_backup)
+             else getString(R.string.fork_last_backup, DateUtils.getRelativeTimeSpanString(lastBackup)),
++            resources.getQuantityString(R.plurals.fork_pending, pendingCount, pendingCount)
++                .takeIf { pendingCount > 0 },
+             error?.let { getString(R.string.fork_last_error, it) }
+         ).joinToString("\n")
+     }
+@@ -55,6 +59,12 @@ fun PreferenceFragmentCompat.setupBackendSettings() {
+     model.summaryProvider = Preference.SummaryProvider<EditTextPreference> { Backend.summaryModel }
+ 
+     showStatus()
++    lifecycleScope.launch {
++        Outbox.countPending().collect {
++            pendingCount = it
++            showStatus()
++        }
++    }
+     // the values are saved after the change listeners, so listen to the storage instead
+     val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+         view?.post { if (isAdded) showStatus() }
+@@ -74,8 +84,7 @@ fun PreferenceFragmentCompat.setupBackendSettings() {
+         lifecycleScope.launch {
+             val error = withContext(Dispatchers.IO) {
+                 runCatching {
+-                    BackendSyncWorker.uploadSessions()
+-                    BackendSyncWorker.uploadBackup()
++                    BackendSyncWorker.syncAll(withBackup = true)
+                 }.exceptionOrNull()?.backendMessage(context)
+             }
+             Backend.prefs.edit {
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+index 7a4faddfe..ef2e2aa3c 100644
+--- a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
++++ b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+@@ -3,6 +3,7 @@ package com.github.libretube.fork
+ import android.content.Context
+ import android.util.Log
+ import androidx.core.content.edit
++import androidx.work.BackoffPolicy
+ import androidx.work.Constraints
+ import androidx.work.CoroutineWorker
+ import androidx.work.ExistingPeriodicWorkPolicy
+@@ -26,7 +27,7 @@ import retrofit2.HttpException
+ import java.util.concurrent.TimeUnit
+ 
+ /**
+- * Sends the watch sessions, and the whole backup when [KEY_BACKUP] is set.
++ * Sends the ratings, comments and watch sessions, and the whole backup when [KEY_BACKUP] is set.
+  */
+ class BackendSyncWorker(context: Context, parameters: WorkerParameters) :
+     CoroutineWorker(context, parameters) {
+@@ -35,16 +36,17 @@ class BackendSyncWorker(context: Context, parameters: WorkerParameters) :
+         if (!Backend.isConfigured) return Result.success()
+ 
+         return try {
+-            uploadSessions()
+-            if (inputData.getBoolean(KEY_BACKUP, false)) uploadBackup()
+-            Backend.prefs.edit { remove(Backend.LAST_ERROR) }
++            // nothing sent: the last error is still true
++            if (syncAll(inputData.getBoolean(KEY_BACKUP, false))) {
++                Backend.prefs.edit { remove(Backend.LAST_ERROR) }
++            }
+             Result.success()
+         } catch (e: CancellationException) {
+             throw e
+         } catch (e: Exception) {
+             Log.e(TAG(), "sync failed: $e")
+-            // a refused request will be refused again, wait for the next scheduled run
+-            val isRefused = e is HttpException && e.code() in 400..499
++            // wrong token or data: wait for the next scheduled run. A proxy without its server says 404.
++            val isRefused = e is HttpException && e.code() in listOf(401, 413, 422)
+             Backend.prefs.edit { putString(Backend.LAST_ERROR, e.backendMessage(applicationContext)) }
+             if (isRefused) Result.failure() else Result.retry()
+         }
+@@ -72,21 +74,54 @@ class BackendSyncWorker(context: Context, parameters: WorkerParameters) :
+         /**
+          * Send the sessions soon. The delay leaves time to save the last one, and groups short videos.
+          */
+-        fun scheduleSessions() {
++        fun scheduleSessions() = schedule(delaySeconds = 30)
++
++        /**
++         * Send everything that is waiting, and try again until the server can be reached.
++         */
++        fun schedule(delaySeconds: Long = 0) {
+             if (!Backend.isConfigured) return
+             val work = OneTimeWorkRequestBuilder<BackendSyncWorker>()
+-                .setInitialDelay(30, TimeUnit.SECONDS)
++                .setInitialDelay(delaySeconds, TimeUnit.SECONDS)
++                .setBackoffCriteria(BackoffPolicy.LINEAR, 5, TimeUnit.MINUTES)
+                 .setConstraints(network)
+                 .build()
+             WorkManager.getInstance(LibreTubeApp.instance)
+                 .enqueueUniqueWork(SESSIONS_WORK, ExistingWorkPolicy.REPLACE, work)
+         }
+ 
+-        suspend fun uploadSessions() {
++        /**
++         * What one step can't send must not hold back the others, so the first error is thrown at the end.
++         *
++         * @return whether the server received something
++         */
++        suspend fun syncAll(withBackup: Boolean): Boolean {
++            val steps = listOfNotNull(
++                Outbox::flush,
++                ::uploadSessions,
++                if (withBackup) suspend { uploadBackup(); true } else null
++            )
++            var error: Exception? = null
++            var isSent = false
++            for (step in steps) {
++                try {
++                    isSent = step() || isSent
++                } catch (e: CancellationException) {
++                    throw e
++                } catch (e: Exception) {
++                    error = error ?: e
++                }
++            }
++            error?.let { throw it }
++            return isSent
++        }
++
++        private suspend fun uploadSessions(): Boolean {
+             val dao = ForkDatabase.instance.watchSessionDao()
++            var isSent = false
+             while (true) {
+                 val sessions = dao.unsynced(BATCH_SIZE)
+-                if (sessions.isEmpty()) return
++                if (sessions.isEmpty()) return isSent
+ 
+                 Backend.api.uploadViews(
+                     sessions.map {
+@@ -104,11 +139,12 @@ class BackendSyncWorker(context: Context, parameters: WorkerParameters) :
+                     }
+                 )
+                 sessions.forEach { dao.markSynced(it.id, it.watchedMs) }
+-                if (sessions.size < BATCH_SIZE) return
++                isSent = true
++                if (sessions.size < BATCH_SIZE) return true
+             }
+         }
+ 
+-        suspend fun uploadBackup() {
++        private suspend fun uploadBackup() {
+             val backup = BackupFile()
+             BackupOption.all.forEach { it.onSelected(backup) }
+             val body = JsonHelper.json.encodeToString(backup)
+diff --git a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+index 8e803efcf..29fa6b78d 100644
+--- a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
++++ b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+@@ -1,42 +1,58 @@
+ package com.github.libretube.fork
+ 
++import android.graphics.Color
+ import android.os.Bundle
+ import android.text.format.DateUtils
+ import android.view.View
+ import android.view.ViewGroup
+ import android.view.WindowManager
+-import android.widget.LinearLayout
++import android.widget.FrameLayout
++import android.widget.TextView
++import androidx.annotation.StringRes
++import androidx.annotation.StyleRes
++import androidx.appcompat.widget.PopupMenu
+ import androidx.core.content.edit
+ import androidx.core.os.bundleOf
++import androidx.core.text.bold
++import androidx.core.text.buildSpannedString
++import androidx.core.view.ViewCompat
++import androidx.core.view.children
+ import androidx.core.view.isInvisible
+ import androidx.core.view.isVisible
+ import androidx.core.widget.doAfterTextChanged
+ import androidx.fragment.app.activityViewModels
+ import androidx.lifecycle.lifecycleScope
+ import com.github.libretube.R
++import com.github.libretube.api.JsonHelper
+ import com.github.libretube.api.obj.StreamItem
+ import com.github.libretube.constants.IntentData
+ import com.github.libretube.databinding.ForkNotesSheetBinding
++import com.github.libretube.databinding.ForkRatingItemBinding
+ import com.github.libretube.databinding.ForkTimedRowBinding
+ import com.github.libretube.extensions.parcelable
+ import com.github.libretube.extensions.toID
+-import com.github.libretube.extensions.toastFromMainDispatcher
+-import com.github.libretube.extensions.toastFromMainThread
+ import com.github.libretube.helpers.NavigationHelper
+ import com.github.libretube.parcelable.PlayerData
+ import com.github.libretube.ui.models.CommonPlayerViewModel
+ import com.github.libretube.ui.sheets.ExpandablePlayerSheet
+-import com.google.android.material.button.MaterialButton
++import com.google.android.material.R.style.TextAppearance_Material3_BodyLarge
++import com.google.android.material.R.style.TextAppearance_Material3_BodyMedium
++import com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
++import com.google.android.material.card.MaterialCardView
++import com.google.android.material.color.MaterialColors
+ import com.google.android.material.dialog.MaterialAlertDialogBuilder
+ import com.google.android.material.tabs.TabLayout
++import com.google.android.material.textfield.TextInputEditText
++import java.io.IOException
++import java.util.UUID
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.FlowPreview
+ import kotlinx.coroutines.NonCancellable
+-import kotlinx.coroutines.currentCoroutineContext
+ import kotlinx.coroutines.ensureActive
++import kotlinx.coroutines.flow.debounce
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+-import java.util.UUID
+ 
+ /**
+  * Implemented by the fragment that plays the video, if there is one.
+@@ -47,7 +63,7 @@ interface PlaybackHost {
+ }
+ 
+ /**
+- * Rating, comment, timed notes and summary of a video.
++ * Rating, comments and summary of a video.
+  */
+ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     private var _binding: ForkNotesSheetBinding? = null
+@@ -58,12 +74,12 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     private val videoId by lazy { video.url!!.toID() }
+     private val host get() = (parentFragment as? PlaybackHost)?.takeIf { it.playingVideoId == videoId }
+ 
+-    private var state: VideoState? = null
++    private var state = VideoState()
++    private var pendingPaths = emptyList<String>()
+     private var runningRequests = 0
+ 
+-    // the position is the one where the user started to write
+-    private var notePositionS: Long? = null
+-    private var noteId = UUID.randomUUID().toString()
++    // the moment when the user started to write
++    private var momentS: Long? = null
+ 
+     override fun getSheetMaxHeightPx() =
+         if (parentFragment is PlaybackHost) commonPlayerViewModel.maxSheetHeightPx
+@@ -82,33 +98,52 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+ 
+         // the next video can start while the sheet is open
+         binding.title.text = video.title
+-        listOf(R.string.fork_review, R.string.fork_notes, R.string.fork_summary).forEach {
++        listOf(R.string.fork_comments, R.string.fork_summary).forEach {
+             binding.tabs.addTab(binding.tabs.newTab().setText(it))
+         }
+         binding.tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+             override fun onTabSelected(tab: TabLayout.Tab) {
+                 binding.scroll.scrollTo(0, 0)
+-                showPage()
++                binding.commentsPage.isVisible = tab.position == 0
++                binding.summaryPage.isVisible = tab.position == 1
+             }
+ 
+             override fun onTabUnselected(tab: TabLayout.Tab) = Unit
+             override fun onTabReselected(tab: TabLayout.Tab) = Unit
+         })
+-        binding.retry.setOnClickListener { load() }
+ 
+-        setupReview()
+-        setupNotes()
++        setupRating()
++        setupComposer()
+         setupSummary()
+         load()
+     }
+ 
+-    private fun load() = request {
+-        state = Backend.api.getVideo(videoId)
+-        restoreNoteDraft()
+-        showReview()
+-        showNotes()
++    @OptIn(FlowPreview::class)
++    private fun load() {
++        viewLifecycleOwner.lifecycleScope.launch {
++            Outbox.cached(videoId)?.let { state = it }
++            showState()
++            request {
++                try {
++                    Outbox.refresh(videoId)?.let { state = it }
++                } catch (e: IOException) {
++                    if (e is BackendNotConfigured) throw e
++                    showMessage(getString(R.string.fork_offline))
++                }
++                showState()
++            }
++            // most changes are sent at once, so don't flash
++            Outbox.pendingPaths(videoId).debounce(1500).collect {
++                pendingPaths = it
++                showComments()
++            }
++        }
++    }
++
++    private fun showState() {
++        showRating()
++        showComments()
+         showSummary()
+-        showPage()
+     }
+ 
+     /**
+@@ -134,159 +169,147 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         }
+     }
+ 
+-    /**
+-     * Finish [block] even if the sheet is closed meanwhile, and tell if it fails then.
+-     */
+-    private suspend fun write(block: suspend () -> Unit) {
+-        val context = requireContext().applicationContext
+-        val error = withContext(NonCancellable) {
+-            val error = runCatching { block() }.exceptionOrNull()
+-            if (error != null && _binding == null) {
+-                context.toastFromMainDispatcher(withContext(Dispatchers.IO) { error.backendMessage(context) })
+-            }
+-            error
+-        }
+-        currentCoroutineContext().ensureActive()
+-        if (error != null) throw error
+-    }
+-
+     private fun showMessage(text: String?) {
+         binding.message.text = text
+         binding.message.isVisible = text != null
+-        binding.retry.isVisible = text != null && state == null
+         if (text != null) binding.scroll.scrollTo(0, 0)
+     }
+ 
+-    private fun showPage() {
+-        val page = binding.tabs.selectedTabPosition.takeIf { state != null }
+-        binding.reviewPage.isVisible = page == 0
+-        binding.notesPage.isVisible = page == 1
+-        binding.summaryPage.isVisible = page == 2
++    /**
++     * Save on the phone. The queue sends it, even if the sheet is closed or the server is away.
++     */
++    private fun save(path: String, body: String?, change: (VideoState) -> VideoState) {
++        viewLifecycleOwner.lifecycleScope.launch {
++            withContext(NonCancellable) {
++                state = Outbox.save(videoId, "api/videos/$videoId/$path", body, change)
++            }
++            ensureActive()
++            showRating()
++            showComments()
++        }
+     }
+ 
+-    private fun setupReview() {
++    private fun setupRating() {
+         for ((index, emoji) in RATINGS.withIndex()) {
+-            val button = MaterialButton(
+-                requireContext(), null, com.google.android.material.R.attr.materialButtonOutlinedStyle
+-            )
+-            button.id = View.generateViewId()
+-            button.text = emoji
+-            button.textSize = 24f
+-            button.contentDescription = getString(R.string.fork_rating_description, emoji, index + 1)
+-            button.tag = index + 1
+-            button.setPadding(0, button.paddingTop, 0, button.paddingBottom)
+-            // a click, not a check: showing the stored rating must not save it again
+-            button.setOnClickListener { saveReview() }
+-            binding.rating.addView(
+-                button,
+-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+-            )
++            val item = ForkRatingItemBinding.inflate(layoutInflater, binding.rating, true)
++            item.emoji.text = emoji
++            item.label.setText(RATING_LABELS[index])
++            item.root.contentDescription =
++                getString(R.string.fork_rating_description, getString(RATING_LABELS[index]), index + 1)
++            item.root.setOnClickListener {
++                // the same one again removes it
++                val rating = (index + 1).takeIf { it != state.rating }
++                val body = RatingUpload(video.title, video.uploaderName, video.duration, rating)
++                save("rating", JsonHelper.json.encodeToString(body)) { it.copy(rating = rating) }
++            }
+         }
+-        binding.saveReview.setOnClickListener { saveReview() }
+     }
+ 
+-    private val selectedRating
+-        get() = binding.rating.findViewById<View>(binding.rating.checkedButtonId)?.tag as Int?
+-
+-    private fun showReview() {
+-        val rating = state?.rating
+-        binding.rating.clearChecked()
+-        if (rating != null) binding.rating.check(binding.rating.getChildAt(rating - 1).id)
+-        binding.comment.setText(readDraft(DRAFT_COMMENT) ?: state?.comment)
++    private fun showRating() {
++        val selectedColor = MaterialColors.getColor(
++            binding.rating, com.google.android.material.R.attr.colorSecondaryContainer
++        )
++        binding.rating.children.forEachIndexed { index, item ->
++            val isSelected = state.rating == index + 1
++            (item as MaterialCardView).isChecked = isSelected
++            item.setCardBackgroundColor(if (isSelected) selectedColor else Color.TRANSPARENT)
++            item.alpha = if (isSelected || state.rating == null) 1f else 0.5f
++        }
+     }
+ 
+-    private fun saveReview() {
+-        val rating = selectedRating
+-        val comment = binding.comment.text?.toString().orEmpty().trim()
+-        request {
+-            write {
+-                Backend.api.saveReview(
+-                    videoId, ReviewUpload(video.title, video.uploaderName, video.duration, rating, comment)
+-                )
+-            }
+-            state = state?.copy(rating = rating, comment = comment)
+-            requireContext().toastFromMainThread(R.string.fork_saved)
++    private fun setupComposer() {
++        // a comment written after the end is about the whole video
++        binding.withMoment.isVisible = host != null
++        binding.withMoment.isChecked = host?.let {
++            it.playbackPositionMs / 1000 < (video.duration ?: 0) * 0.95
++        } ?: false
++
++        binding.comment.doAfterTextChanged {
++            momentS = if (it.isNullOrBlank()) null else momentS ?: host?.playbackPositionMs?.div(1000)
++            showComposer()
++        }
++        readDraft()
++        showComposer()
++
++        binding.send.setOnClickListener {
++            val comment = Comment(
++                id = UUID.randomUUID().toString(),
++                position_s = momentS.takeIf { binding.withMoment.isChecked },
++                text = binding.comment.text.toString().trim(),
++                created_at = System.currentTimeMillis()
++            )
++            binding.comment.text = null
++            saveComment(comment)
+         }
+     }
+ 
+-    private fun setupNotes() {
+-        binding.note.doAfterTextChanged {
+-            if (it.isNullOrBlank()) {
+-                notePositionS = null
+-            } else if (notePositionS == null) {
+-                notePositionS = currentPositionS()
+-            }
+-            showNoteTime()
+-        }
+-        binding.addNote.setOnClickListener {
+-            val text = binding.note.text?.toString().orEmpty().trim()
+-            val position = notePositionS
+-            if (text.isEmpty() || position == null) return@setOnClickListener
++    private fun showComposer() {
++        binding.send.isEnabled = !binding.comment.text.isNullOrBlank()
++        binding.withMoment.text = momentS?.let { getString(R.string.fork_at, DateUtils.formatElapsedTime(it)) }
++            ?: getString(R.string.fork_with_moment)
++    }
+ 
+-            val note = TimedNote(noteId, position, text)
+-            binding.addNote.isEnabled = false
+-            request {
+-                try {
+-                    write {
+-                        Backend.api.saveNote(
+-                            videoId, note.id, NoteUpload(video.title, video.uploaderName, video.duration, position, text)
+-                        )
+-                        Backend.prefs.edit { remove("$DRAFT_NOTE$videoId") }
+-                    }
+-                } finally {
+-                    _binding?.addNote?.isEnabled = true
+-                }
+-                // the same id is sent again after a failure, so that a note is never stored twice
+-                noteId = UUID.randomUUID().toString()
+-                binding.note.text = null
+-                state = state?.let { s -> s.copy(notes = (s.notes + note).sortedBy { it.position_s }) }
+-                showNotes()
+-            }
++    private fun saveComment(comment: Comment) {
++        val body = CommentUpload(
++            video.title, video.uploaderName, video.duration, comment.position_s, comment.text, comment.created_at
++        )
++        save(comment.path, JsonHelper.json.encodeToString(body)) { state ->
++            val comments = state.comments.filter { it.id != comment.id } + comment
++            state.copy(
++                comments = comments.sortedWith(compareBy(nullsFirst<Long>(), Comment::position_s).thenBy { it.created_at })
++            )
+         }
+     }
+ 
+-    private fun currentPositionS(): Long? = when {
+-        parentFragment !is PlaybackHost -> null
+-        // the player has moved on to the next video, so this one has ended
+-        else -> host?.playbackPositionMs?.div(1000) ?: video.duration?.coerceAtLeast(0) ?: 0
++    private val Comment.path get() = "comments/$id"
++
++    private fun showComments() {
++        binding.commentsEmpty.isVisible = state.comments.isEmpty()
++        binding.comments.removeAllViews()
++        for (comment in state.comments) {
++            val row = addTimedRow(binding.comments, comment.position_s, comment.text)
++            row.waiting.isVisible = pendingPaths.any { it.endsWith(comment.path) }
++            row.menu.isVisible = true
++            row.menu.setOnClickListener { showMenu(it, comment) }
++        }
+     }
+ 
+-    private fun showNoteTime() {
+-        val position = notePositionS
+-        binding.noteLayout.hint =
+-            if (position == null) getString(R.string.fork_new_note)
+-            else getString(R.string.fork_new_note_at, DateUtils.formatElapsedTime(position))
+-        binding.addNote.isEnabled = position != null
++    private fun showMenu(anchor: View, comment: Comment) {
++        val menu = PopupMenu(requireContext(), anchor)
++        menu.menu.add(R.string.fork_edit).setOnMenuItemClickListener { edit(comment); true }
++        menu.menu.add(R.string.fork_delete).setOnMenuItemClickListener { confirmDelete(comment); true }
++        menu.show()
+     }
+ 
+-    private fun showNotes() {
+-        val notes = state?.notes.orEmpty()
+-        val canAdd = parentFragment is PlaybackHost
+-        val hasDraft = notePositionS != null
+-        binding.noteLayout.isVisible = canAdd || hasDraft
+-        binding.addNote.isVisible = canAdd || hasDraft
+-        binding.notesHint.isVisible = !canAdd || notes.isEmpty()
+-        binding.notesHint.setText(if (canAdd) R.string.fork_notes_empty else R.string.fork_notes_not_playing)
+-        showNoteTime()
+-
+-        binding.notes.removeAllViews()
+-        for (note in notes) {
+-            val row = addTimedRow(binding.notes, note.position_s, note.text)
+-            row.delete.isVisible = true
+-            row.delete.setOnClickListener { confirmDelete(note) }
+-        }
++    private fun edit(comment: Comment) {
++        val field = TextInputEditText(requireContext())
++        field.inputType = binding.comment.inputType
++        field.filters = binding.comment.filters
++        field.setText(comment.text)
++        field.setSelection(comment.text.length)
++        val margin = resources.getDimensionPixelSize(R.dimen.fork_dialog_margin)
++        MaterialAlertDialogBuilder(requireContext())
++            .setTitle(R.string.fork_edit)
++            .setView(FrameLayout(requireContext()).apply {
++                setPadding(margin, 0, margin, 0)
++                addView(field)
++            })
++            .setNegativeButton(R.string.cancel, null)
++            .setPositiveButton(R.string.save) { _, _ ->
++                val text = field.text.toString().trim()
++                if (text.isNotEmpty()) saveComment(comment.copy(text = text))
++            }
++            .show()
+     }
+ 
+-    private fun confirmDelete(note: TimedNote) {
++    private fun confirmDelete(comment: Comment) {
+         MaterialAlertDialogBuilder(requireContext())
+-            .setTitle(R.string.fork_delete_note)
+-            .setMessage(note.text)
++            .setTitle(R.string.fork_delete_comment)
++            .setMessage(comment.text)
+             .setNegativeButton(R.string.cancel, null)
+-            .setPositiveButton(R.string.fork_delete_note) { _, _ ->
+-                request {
+-                    write { Backend.api.deleteNote(videoId, note.id) }
+-                    state = state?.let { it.copy(notes = it.notes - note) }
+-                    showNotes()
++            .setPositiveButton(R.string.fork_delete) { _, _ ->
++                save(comment.path, null) { state ->
++                    state.copy(comments = state.comments.filter { it.id != comment.id })
+                 }
+             }
+             .show()
+@@ -304,7 +327,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+                         videoId,
+                         SummaryRequest(video.title, video.uploaderName, video.duration, Backend.summaryModel)
+                     )
+-                    state = state?.copy(summary = summary)
++                    state = Outbox.saveSummary(videoId, summary)
+                 } finally {
+                     if (_binding != null) {
+                         binding.summarize.isEnabled = true
+@@ -329,24 +352,61 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     }
+ 
+     private fun showSummary() {
+-        val summary = state?.summary
+-        binding.summaryText.isVisible = summary != null
+-        binding.summaryText.text = summary?.summary
++        val summary = state.summary
+         binding.summaryHint.text =
+             if (summary == null) getString(R.string.fork_summary_empty)
+             else getString(R.string.fork_summary_by, summary.model)
+         binding.summarize.setText(
+             if (summary == null) R.string.fork_summarize else R.string.fork_summarize_again
+         )
+-        binding.points.removeAllViews()
+-        summary?.points?.forEach { addTimedRow(binding.points, it.start, it.text) }
++        val content = binding.summaryContent
++        content.removeAllViews()
++        if (summary == null) return
++
++        addText(summary.summary, TextAppearance_Material3_BodyLarge)
++        if (summary.points.isNotEmpty()) addHeading(R.string.fork_steps)
++        for (point in summary.points) {
++            addTimedRow(content, point.start, buildSpannedString {
++                if (point.title.isNotEmpty()) bold { appendLine(point.title) }
++                append(point.text)
++            })
++        }
++        if (summary.arguments.isNotEmpty()) addHeading(R.string.fork_arguments)
++        summary.arguments.forEach { addText("•  $it") }
++        if (summary.facts.isNotEmpty()) addHeading(R.string.fork_facts)
++        summary.facts.forEach { addText("•  $it") }
++        if (summary.conclusion.isNotEmpty()) {
++            addHeading(R.string.fork_conclusion)
++            addText(summary.conclusion)
++        }
++    }
++
++    private fun addHeading(@StringRes text: Int) {
++        val view = addText(getString(text), TextAppearance_Material3_TitleMedium)
++        view.setTextColor(MaterialColors.getColor(view, androidx.appcompat.R.attr.colorPrimary))
++        ViewCompat.setAccessibilityHeading(view, true)
++        view.setPadding(0, view.paddingTop * 3, 0, 0)
++    }
++
++    private fun addText(text: String, @StyleRes style: Int = TextAppearance_Material3_BodyMedium): TextView {
++        val view = TextView(requireContext())
++        view.setTextAppearance(style)
++        view.text = text
++        view.setTextIsSelectable(true)
++        val padding = resources.getDimensionPixelSize(R.dimen.fork_text_padding)
++        view.setPadding(0, padding, 0, padding)
++        binding.summaryContent.addView(view)
++        return view
+     }
+ 
+-    private fun addTimedRow(parent: ViewGroup, positionS: Long, text: String): ForkTimedRowBinding {
++    private fun addTimedRow(parent: ViewGroup, positionS: Long?, text: CharSequence): ForkTimedRowBinding {
+         val row = ForkTimedRowBinding.inflate(layoutInflater, parent, true)
+-        row.time.text = DateUtils.formatElapsedTime(positionS)
+         row.text.text = text
+-        row.time.setOnClickListener { playAt(positionS) }
++        row.time.isVisible = positionS != null
++        if (positionS != null) {
++            row.time.text = DateUtils.formatElapsedTime(positionS)
++            row.time.setOnClickListener { playAt(positionS) }
++        }
+         return row
+     }
+ 
+@@ -360,34 +420,27 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         }
+     }
+ 
+-    private fun readDraft(kind: String) = Backend.prefs.getString("$kind$videoId", null)
+-
+     /**
+-     * The id is part of the draft: if the note did reach the server, it is replaced and not doubled.
++     * Text that was not sent is kept until the sheet of this video is opened again.
+      */
+-    private fun restoreNoteDraft() {
+-        val (id, position, text) = readDraft(DRAFT_NOTE)?.split(' ', limit = 3) ?: return
+-        noteId = id
+-        notePositionS = position.toLong()
+-        binding.note.setText(text)
++    private fun readDraft() {
++        val (moment, text) = Backend.prefs.getString(DRAFT + videoId, null)?.split(' ', limit = 2) ?: return
++        if (moment.isNotEmpty()) binding.withMoment.isVisible = true
++        binding.withMoment.isChecked = moment.isNotEmpty()
++        // the text listener keeps this moment
++        momentS = moment.toLongOrNull()
++        binding.comment.setText(text)
+     }
+ 
+-    /**
+-     * Text that was not sent is kept until the sheet of this video is opened again.
+-     */
+-    private fun writeDrafts() {
+-        val state = state ?: return
+-        val comment = binding.comment.text?.toString().orEmpty()
+-        val note = binding.note.text?.toString().orEmpty()
+-        Backend.prefs.edit {
+-            putString("$DRAFT_COMMENT$videoId", comment.takeIf { it.trim() != state.comment })
+-            putString("$DRAFT_NOTE$videoId", notePositionS?.let { "$noteId $it $note" })
+-        }
++    private fun writeDraft() {
++        val text = binding.comment.text.toString()
++        val moment = momentS?.takeIf { binding.withMoment.isChecked } ?: ""
++        Backend.prefs.edit { putString(DRAFT + videoId, "$moment $text".takeIf { text.isNotBlank() }) }
+     }
+ 
+     override fun onStop() {
+         super.onStop()
+-        if (_binding != null) writeDrafts()
++        if (_binding != null) writeDraft()
+     }
+ 
+     override fun onDestroyView() {
+@@ -397,8 +450,14 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+ 
+     companion object {
+         private val RATINGS = listOf("😡", "😕", "😐", "🙂", "🤩")
+-        private const val DRAFT_COMMENT = "draft_comment_"
+-        private const val DRAFT_NOTE = "draft_note_"
++        private val RATING_LABELS = listOf(
++            R.string.fork_rating_1,
++            R.string.fork_rating_2,
++            R.string.fork_rating_3,
++            R.string.fork_rating_4,
++            R.string.fork_rating_5
++        )
++        private const val DRAFT = "draft_"
+ 
+         fun of(video: StreamItem) = NotesSheet().apply {
+             arguments = bundleOf(IntentData.streamItem to video)
+diff --git a/app/src/main/java/com/github/libretube/fork/Outbox.kt b/app/src/main/java/com/github/libretube/fork/Outbox.kt
+new file mode 100644
+index 000000000..009dd1f1d
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/Outbox.kt
+@@ -0,0 +1,161 @@
++package com.github.libretube.fork
++
++import androidx.room.Dao
++import androidx.room.Entity
++import androidx.room.PrimaryKey
++import androidx.room.Query
++import androidx.room.Transaction
++import androidx.room.Upsert
++import com.github.libretube.api.JsonHelper
++import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import okhttp3.MediaType.Companion.toMediaType
++import okhttp3.RequestBody.Companion.toRequestBody
++import retrofit2.HttpException
++
++/**
++ * A change that the server doesn't have yet. The path is the key, so only the last change of a rating
++ * or comment is sent. No [body] means that it is deleted.
++ */
++@Entity(tableName = "pendingRequest")
++data class PendingRequest(
++    @PrimaryKey val path: String,
++    val videoId: String,
++    val body: String?,
++    val createdAt: Long
++)
++
++/**
++ * The last known [VideoState] of a video as JSON, including the changes that are not sent yet.
++ */
++@Entity(tableName = "videoCache")
++data class CachedVideo(@PrimaryKey val videoId: String, val state: String) {
++    fun decode() = runCatching { JsonHelper.json.decodeFromString<VideoState>(state) }.getOrNull()
++}
++
++@Dao
++interface OutboxDao {
++    @Upsert
++    suspend fun upsert(request: PendingRequest)
++
++    @Upsert
++    suspend fun upsert(video: CachedVideo)
++
++    @Query("SELECT * FROM videoCache WHERE videoId = :videoId")
++    suspend fun cached(videoId: String): CachedVideo?
++
++    @Query("SELECT * FROM pendingRequest ORDER BY createdAt")
++    suspend fun pending(): List<PendingRequest>
++
++    @Query("SELECT path FROM pendingRequest WHERE videoId = :videoId")
++    fun pendingPaths(videoId: String): Flow<List<String>>
++
++    @Query("SELECT COUNT(*) FROM pendingRequest")
++    fun countPending(): Flow<Int>
++
++    @Query("SELECT EXISTS (SELECT 1 FROM pendingRequest WHERE videoId = :videoId)")
++    suspend fun isPending(videoId: String): Boolean
++
++    // the body is compared because it may have changed during the upload
++    @Query("DELETE FROM pendingRequest WHERE path = :path AND body IS :body")
++    suspend fun markSent(path: String, body: String?)
++
++    @Transaction
++    suspend fun update(
++        videoId: String,
++        request: PendingRequest?,
++        change: (VideoState) -> VideoState
++    ): VideoState {
++        val state = change(cached(videoId)?.decode() ?: VideoState())
++        upsert(CachedVideo(videoId, JsonHelper.json.encodeToString(state)))
++        if (request != null) upsert(request)
++        return state
++    }
++
++    @Transaction
++    suspend fun refresh(videoId: String, state: VideoState) {
++        // what the user wrote wins until the server has it
++        val isPending = isPending(videoId)
++        update(videoId, null) { if (isPending) it.copy(summary = state.summary) else state }
++    }
++}
++
++/**
++ * Ratings and comments are saved on the phone first and sent when the server can be reached.
++ */
++object Outbox {
++    private val dao get() = ForkDatabase.instance.outboxDao()
++
++    // an older change must not arrive after a newer one, or a refresh erase what was just sent
++    private val mutex = Mutex()
++
++    suspend fun cached(videoId: String) = dao.cached(videoId)?.decode()
++    fun pendingPaths(videoId: String) = dao.pendingPaths(videoId)
++    fun countPending() = dao.countPending()
++
++    /**
++     * Save [change] on the phone and queue its request.
++     */
++    suspend fun save(
++        videoId: String,
++        path: String,
++        body: String?,
++        change: (VideoState) -> VideoState
++    ): VideoState {
++        val request = PendingRequest(path, videoId, body, System.currentTimeMillis())
++        val state = dao.update(videoId, request, change)
++        BackendSyncWorker.schedule()
++        return state
++    }
++
++    suspend fun saveSummary(videoId: String, summary: VideoSummary) =
++        dao.update(videoId, null) { it.copy(summary = summary) }
++
++    /**
++     * @return whether the server received something
++     */
++    suspend fun flush(): Boolean = mutex.withLock { sendPending() }
++
++    /**
++     * Send what is waiting, then load the state of the video from the server.
++     */
++    suspend fun refresh(videoId: String): VideoState? = mutex.withLock {
++        try {
++            sendPending()
++        } catch (_: HttpException) {
++            // it stays in the queue, and must not prevent reading
++        }
++        dao.refresh(videoId, Backend.api.getVideo(videoId))
++        cached(videoId)
++    }
++
++    private suspend fun sendPending(): Boolean {
++        val requests = dao.pending()
++        if (requests.isEmpty()) return false
++        val api = Backend.api
++        sendAll(requests) {
++            if (it.body == null) api.delete(it.path)
++            else api.put(it.path, it.body.toRequestBody("application/json".toMediaType()))
++            dao.markSent(it.path, it.body)
++        }
++        return true
++    }
++}
++
++/**
++ * Send all [requests] in order. One that the server refuses doesn't hold back the others, but any other
++ * failure would hit them too and stops here.
++ */
++suspend fun sendAll(requests: List<PendingRequest>, send: suspend (PendingRequest) -> Unit) {
++    var refusal: HttpException? = null
++    for (request in requests) {
++        try {
++            send(request)
++        } catch (e: HttpException) {
++            if (e.code() == 401 || e.code() !in 400..499) throw e
++            refusal = refusal ?: e
++        }
++    }
++    refusal?.let { throw it }
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/WatchSession.kt b/app/src/main/java/com/github/libretube/fork/WatchSession.kt
+index 15be8ada3..738d663f7 100644
+--- a/app/src/main/java/com/github/libretube/fork/WatchSession.kt
++++ b/app/src/main/java/com/github/libretube/fork/WatchSession.kt
+@@ -9,6 +9,8 @@ import androidx.room.Query
+ import androidx.room.Room
+ import androidx.room.RoomDatabase
+ import androidx.room.Upsert
++import androidx.room.migration.Migration
++import androidx.sqlite.db.SupportSQLiteDatabase
+ import com.github.libretube.LibreTubeApp
+ 
+ /**
+@@ -58,13 +60,23 @@ interface WatchSessionDao {
+ /**
+  * Separate from the upstream database, whose schema version belongs to upstream.
+  */
+-@Database(entities = [WatchSession::class], version = 1, exportSchema = false)
++@Database(entities = [WatchSession::class, PendingRequest::class, CachedVideo::class], version = 2, exportSchema = false)
+ abstract class ForkDatabase : RoomDatabase() {
+     abstract fun watchSessionDao(): WatchSessionDao
++    abstract fun outboxDao(): OutboxDao
+ 
+     companion object {
++        private val MIGRATION_1_2 = object : Migration(1, 2) {
++            override fun migrate(db: SupportSQLiteDatabase) {
++                db.execSQL("CREATE TABLE `pendingRequest` (`path` TEXT NOT NULL, `videoId` TEXT NOT NULL, `body` TEXT, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`path`))")
++                db.execSQL("CREATE TABLE `videoCache` (`videoId` TEXT NOT NULL, `state` TEXT NOT NULL, PRIMARY KEY(`videoId`))")
++            }
++        }
++
+         val instance by lazy {
+-            Room.databaseBuilder(LibreTubeApp.instance, ForkDatabase::class.java, "fork.db").build()
++            Room.databaseBuilder(LibreTubeApp.instance, ForkDatabase::class.java, "fork.db")
++                .addMigrations(MIGRATION_1_2)
++                .build()
+         }
+     }
+ }
+diff --git a/app/src/main/java/com/github/libretube/ui/activities/MainActivity.kt b/app/src/main/java/com/github/libretube/ui/activities/MainActivity.kt
+index 6ee70ed21..2b7dbe26f 100644
+--- a/app/src/main/java/com/github/libretube/ui/activities/MainActivity.kt
++++ b/app/src/main/java/com/github/libretube/ui/activities/MainActivity.kt
+@@ -40,6 +40,7 @@ import com.github.libretube.enums.ImportFormat
+ import com.github.libretube.enums.SearchType
+ import com.github.libretube.enums.TopLevelDestination
+ import com.github.libretube.extensions.anyChildFocused
++import com.github.libretube.fork.BackendSyncWorker
+ import com.github.libretube.helpers.ImportHelper
+ import com.github.libretube.helpers.IntentHelper
+ import com.github.libretube.helpers.NavBarHelper
+@@ -101,6 +102,11 @@ class MainActivity : AbstractPlayerHostActivity() {
+         }
+     }
+ 
++    override fun onStart() {
++        super.onStart()
++        BackendSyncWorker.schedule()
++    }
++
+     override fun onCreate(savedInstanceState: Bundle?) {
+         installSplashScreen()
+         super.onCreate(savedInstanceState)
+diff --git a/app/src/main/res/layout-land/fragment_player.xml b/app/src/main/res/layout-land/fragment_player.xml
+index bca2573b0..0960001cf 100644
+--- a/app/src/main/res/layout-land/fragment_player.xml
++++ b/app/src/main/res/layout-land/fragment_player.xml
+@@ -46,7 +46,7 @@
+                     <com.google.android.material.button.MaterialButton
+                         android:id="@+id/relPlayer_notes"
+                         style="@style/PlayerActionsButton"
+-                        android:text="@string/fork_notes"
++                        android:text="@string/fork_comments"
+                         app:icon="@drawable/ic_edit" />
+ 
+                     <com.google.android.material.button.MaterialButton
+diff --git a/app/src/main/res/layout/fork_notes_sheet.xml b/app/src/main/res/layout/fork_notes_sheet.xml
+index b98dfac00..d553366c8 100644
+--- a/app/src/main/res/layout/fork_notes_sheet.xml
++++ b/app/src/main/res/layout/fork_notes_sheet.xml
+@@ -63,30 +63,21 @@
+                         android:layout_height="wrap_content"
+                         android:accessibilityLiveRegion="polite"
+                         android:paddingTop="12dp"
+-                        android:textColor="?attr/colorError"
+-                        android:visibility="gone" />
+-
+-                    <com.google.android.material.button.MaterialButton
+-                        android:id="@+id/retry"
+-                        style="@style/Widget.Material3.Button.TextButton"
+-                        android:layout_width="wrap_content"
+-                        android:layout_height="wrap_content"
+-                        android:text="@string/retry"
++                        android:textColor="?attr/colorOnSurfaceVariant"
+                         android:visibility="gone" />
+ 
+                     <LinearLayout
+-                        android:id="@+id/review_page"
++                        android:id="@+id/comments_page"
+                         android:layout_width="match_parent"
+                         android:layout_height="wrap_content"
+-                        android:orientation="vertical"
+-                        android:visibility="gone">
++                        android:orientation="vertical">
+ 
+-                        <com.google.android.material.button.MaterialButtonToggleGroup
++                        <LinearLayout
+                             android:id="@+id/rating"
+                             android:layout_width="match_parent"
+                             android:layout_height="wrap_content"
+                             android:layout_marginVertical="8dp"
+-                            app:singleSelection="true" />
++                            android:orientation="horizontal" />
+ 
+                         <com.google.android.material.textfield.TextInputLayout
+                             style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+@@ -98,64 +89,52 @@
+                                 android:id="@+id/comment"
+                                 android:layout_width="match_parent"
+                                 android:layout_height="wrap_content"
+-                                android:gravity="top"
+                                 android:inputType="textMultiLine|textCapSentences"
+                                 android:maxLength="10000"
+-                                android:minLines="3" />
++                                android:maxLines="6" />
+                         </com.google.android.material.textfield.TextInputLayout>
+ 
+-                        <com.google.android.material.button.MaterialButton
+-                            android:id="@+id/save_review"
+-                            android:layout_width="wrap_content"
+-                            android:layout_height="wrap_content"
+-                            android:layout_gravity="end"
+-                            android:layout_marginTop="8dp"
+-                            android:text="@string/save" />
+-                    </LinearLayout>
+-
+-                    <LinearLayout
+-                        android:id="@+id/notes_page"
+-                        android:layout_width="match_parent"
+-                        android:layout_height="wrap_content"
+-                        android:orientation="vertical"
+-                        android:visibility="gone">
+-
+-                        <com.google.android.material.textfield.TextInputLayout
+-                            android:id="@+id/note_layout"
+-                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
++                        <LinearLayout
+                             android:layout_width="match_parent"
+                             android:layout_height="wrap_content"
+-                            android:layout_marginTop="8dp"
+-                            android:hint="@string/fork_new_note">
+-
+-                            <com.google.android.material.textfield.TextInputEditText
+-                                android:id="@+id/note"
+-                                android:layout_width="match_parent"
++                            android:layout_marginTop="4dp"
++                            android:gravity="center_vertical"
++                            android:orientation="horizontal">
++
++                            <com.google.android.material.chip.Chip
++                                android:id="@+id/with_moment"
++                                style="@style/Widget.Material3.Chip.Filter"
++                                android:layout_width="wrap_content"
++                                android:layout_height="wrap_content" />
++
++                            <Space
++                                android:layout_width="0dp"
++                                android:layout_height="0dp"
++                                android:layout_weight="1" />
++
++                            <com.google.android.material.button.MaterialButton
++                                android:id="@+id/send"
++                                style="@style/Widget.Material3.Button.TonalButton"
++                                android:layout_width="wrap_content"
+                                 android:layout_height="wrap_content"
+-                                android:inputType="textMultiLine|textCapSentences"
+-                                android:maxLength="10000" />
+-                        </com.google.android.material.textfield.TextInputLayout>
+-
+-                        <com.google.android.material.button.MaterialButton
+-                            android:id="@+id/add_note"
+-                            android:layout_width="wrap_content"
+-                            android:layout_height="wrap_content"
+-                            android:layout_gravity="end"
+-                            android:layout_marginTop="8dp"
+-                            android:text="@string/fork_add_note" />
++                                android:text="@string/fork_send" />
++                        </LinearLayout>
+ 
+                         <TextView
+-                            android:id="@+id/notes_hint"
++                            android:id="@+id/comments_empty"
+                             android:layout_width="match_parent"
+                             android:layout_height="wrap_content"
+                             android:paddingVertical="8dp"
++                            android:text="@string/fork_comments_empty"
+                             android:textColor="?attr/colorOnSurfaceVariant" />
+ 
+                         <LinearLayout
+-                            android:id="@+id/notes"
++                            android:id="@+id/comments"
+                             android:layout_width="match_parent"
+                             android:layout_height="wrap_content"
+-                            android:orientation="vertical" />
++                            android:divider="?android:attr/listDivider"
++                            android:orientation="vertical"
++                            android:showDividers="middle" />
+                     </LinearLayout>
+ 
+                     <LinearLayout
+@@ -165,18 +144,8 @@
+                         android:orientation="vertical"
+                         android:visibility="gone">
+ 
+-                        <TextView
+-                            android:id="@+id/summary_text"
+-                            android:layout_width="match_parent"
+-                            android:layout_height="wrap_content"
+-                            android:lineSpacingMultiplier="1.15"
+-                            android:paddingVertical="12dp"
+-                            android:textColor="?attr/colorOnSurface"
+-                            android:textIsSelectable="true"
+-                            android:textSize="16sp" />
+-
+                         <LinearLayout
+-                            android:id="@+id/points"
++                            android:id="@+id/summary_content"
+                             android:layout_width="match_parent"
+                             android:layout_height="wrap_content"
+                             android:orientation="vertical" />
+diff --git a/app/src/main/res/layout/fork_rating_item.xml b/app/src/main/res/layout/fork_rating_item.xml
+new file mode 100644
+index 000000000..26b9aaf44
+--- /dev/null
++++ b/app/src/main/res/layout/fork_rating_item.xml
+@@ -0,0 +1,37 @@
++<?xml version="1.0" encoding="utf-8"?>
++<com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:app="http://schemas.android.com/apk/res-auto"
++    style="@style/Widget.Material3.CardView.Filled"
++    android:layout_width="0dp"
++    android:layout_height="wrap_content"
++    android:layout_marginHorizontal="2dp"
++    android:layout_weight="1"
++    android:checkable="true"
++    app:cardBackgroundColor="@android:color/transparent"
++    app:checkedIcon="@null">
++
++    <LinearLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:gravity="center"
++        android:importantForAccessibility="noHideDescendants"
++        android:minHeight="72dp"
++        android:orientation="vertical"
++        android:paddingVertical="8dp">
++
++        <TextView
++            android:id="@+id/emoji"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:textColor="?attr/colorOnSurface"
++            android:textSize="30sp" />
++
++        <TextView
++            android:id="@+id/label"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:maxLines="1"
++            android:textColor="?attr/colorOnSurface"
++            android:textSize="12sp" />
++    </LinearLayout>
++</com.google.android.material.card.MaterialCardView>
+diff --git a/app/src/main/res/layout/fork_timed_row.xml b/app/src/main/res/layout/fork_timed_row.xml
+index 1733e52ec..bf0b967be 100644
+--- a/app/src/main/res/layout/fork_timed_row.xml
++++ b/app/src/main/res/layout/fork_timed_row.xml
+@@ -13,25 +13,40 @@
+         android:minWidth="72dp"
+         android:paddingHorizontal="4dp" />
+ 
+-    <TextView
+-        android:id="@+id/text"
++    <LinearLayout
+         android:layout_width="0dp"
+         android:layout_height="wrap_content"
+         android:layout_weight="1"
+         android:minHeight="48dp"
++        android:orientation="vertical"
+         android:paddingStart="4dp"
+         android:paddingTop="14dp"
+         android:paddingEnd="4dp"
+-        android:paddingBottom="8dp"
+-        android:textColor="?attr/colorOnSurface"
+-        android:textIsSelectable="true" />
++        android:paddingBottom="8dp">
++
++        <TextView
++            android:id="@+id/text"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:textColor="?attr/colorOnSurface"
++            android:textIsSelectable="true" />
++
++        <TextView
++            android:id="@+id/waiting"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:text="@string/fork_waiting"
++            android:textColor="?attr/colorOnSurfaceVariant"
++            android:textSize="12sp"
++            android:visibility="gone" />
++    </LinearLayout>
+ 
+     <com.google.android.material.button.MaterialButton
+-        android:id="@+id/delete"
++        android:id="@+id/menu"
+         style="@style/Widget.Material3.Button.IconButton"
+         android:layout_width="48dp"
+         android:layout_height="48dp"
+-        android:contentDescription="@string/fork_delete_note"
++        android:contentDescription="@string/fork_comment_menu"
+         android:visibility="gone"
+-        app:icon="@drawable/ic_delete" />
++        app:icon="@drawable/ic_three_dots" />
+ </LinearLayout>
+diff --git a/app/src/main/res/layout/fragment_player.xml b/app/src/main/res/layout/fragment_player.xml
+index 835803e7d..85b904ac9 100644
+--- a/app/src/main/res/layout/fragment_player.xml
++++ b/app/src/main/res/layout/fragment_player.xml
+@@ -46,7 +46,7 @@
+                     <com.google.android.material.button.MaterialButton
+                         android:id="@+id/relPlayer_notes"
+                         style="@style/PlayerActionsButton"
+-                        android:text="@string/fork_notes"
++                        android:text="@string/fork_comments"
+                         app:icon="@drawable/ic_edit" />
+ 
+                     <com.google.android.material.button.MaterialButton
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index 795dde7e0..743aef876 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -16,18 +16,7 @@
+     <string name="fork_last_error">Dernier essai en échec : %1$s</string>
+     <string name="fork_not_configured">Renseigne l\'adresse et le jeton du serveur dans Réglages, Sauvegarde et restauration.</string>
+     <string name="fork_unreachable">Le serveur ne répond pas. Es-tu connecté au réseau de la maison ou au VPN ?</string>
+-    <string name="fork_notes">Notes</string>
+-    <string name="fork_review">Avis</string>
+-    <string name="fork_review_and_notes">Avis, notes et résumé</string>
+-    <string name="fork_comment">Commentaire</string>
+-    <string name="fork_saved">Enregistré</string>
+     <string name="fork_rating_description">%1$s, %2$d sur 5</string>
+-    <string name="fork_new_note">Nouvelle note</string>
+-    <string name="fork_new_note_at">Note à %1$s</string>
+-    <string name="fork_add_note">Ajouter la note</string>
+-    <string name="fork_delete_note">Supprimer la note</string>
+-    <string name="fork_notes_empty">Une note retient l\'instant de la vidéo où tu commences à écrire.</string>
+-    <string name="fork_notes_not_playing">Lance la vidéo pour ajouter des notes.</string>
+     <string name="fork_summary">Résumé</string>
+     <string name="fork_summarize">Résumer la vidéo</string>
+     <string name="fork_summarize_again">Refaire le résumé</string>
+@@ -36,4 +25,30 @@
+     <string name="fork_summary_by">Écrit par %1$s</string>
+     <string name="fork_show_transcript">Afficher le transcript</string>
+     <string name="fork_summary_model">Modèle de résumé</string>
++    <string name="fork_comments">Mon avis</string>
++    <string name="fork_review_and_notes">Mon avis et résumé</string>
++    <string name="fork_comment">Ajouter un commentaire</string>
++    <string name="fork_rating_1">Nul</string>
++    <string name="fork_rating_2">Bof</string>
++    <string name="fork_rating_3">Moyen</string>
++    <string name="fork_rating_4">Bien</string>
++    <string name="fork_rating_5">Excellent</string>
++    <string name="fork_send">Envoyer</string>
++    <string name="fork_with_moment">À ce moment</string>
++    <string name="fork_at">À %1$s</string>
++    <string name="fork_edit">Modifier</string>
++    <string name="fork_delete">Supprimer</string>
++    <string name="fork_delete_comment">Supprimer ce commentaire ?</string>
++    <string name="fork_comment_menu">Modifier ou supprimer</string>
++    <string name="fork_comments_empty">Pas encore de commentaire.</string>
++    <string name="fork_waiting">En attente du serveur</string>
++    <string name="fork_offline">Le serveur ne répond pas. Tu peux quand même noter et commenter : tout partira à son retour.</string>
++    <string name="fork_steps">Déroulé</string>
++    <string name="fork_arguments">Arguments</string>
++    <string name="fork_facts">Chiffres et noms</string>
++    <string name="fork_conclusion">Conclusion</string>
++    <plurals name="fork_pending">
++        <item quantity="one">%d modification en attente d\'envoi</item>
++        <item quantity="other">%d modifications en attente d\'envoi</item>
++    </plurals>
+ </resources>
+diff --git a/app/src/main/res/values/fork_dimens.xml b/app/src/main/res/values/fork_dimens.xml
+new file mode 100644
+index 000000000..4cb1e75ac
+--- /dev/null
++++ b/app/src/main/res/values/fork_dimens.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
++    <dimen name="fork_dialog_margin">20dp</dimen>
++    <dimen name="fork_text_padding">6dp</dimen>
++</resources>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index c78dc3d02..9903912cd 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -16,18 +16,7 @@
+     <string name="fork_last_error">Last attempt failed: %1$s</string>
+     <string name="fork_not_configured">Set the address and token of your server in Settings, Backup and restore.</string>
+     <string name="fork_unreachable">The server can\'t be reached.</string>
+-    <string name="fork_notes">Notes</string>
+-    <string name="fork_review">Review</string>
+-    <string name="fork_review_and_notes">Review, notes and summary</string>
+-    <string name="fork_comment">Comment</string>
+-    <string name="fork_saved">Saved</string>
+     <string name="fork_rating_description">%1$s, %2$d out of 5</string>
+-    <string name="fork_new_note">New note</string>
+-    <string name="fork_new_note_at">Note at %1$s</string>
+-    <string name="fork_add_note">Add note</string>
+-    <string name="fork_delete_note">Delete note</string>
+-    <string name="fork_notes_empty">A note keeps the position of the video when you start writing.</string>
+-    <string name="fork_notes_not_playing">Play the video to add notes.</string>
+     <string name="fork_summary">Summary</string>
+     <string name="fork_summarize">Summarize the video</string>
+     <string name="fork_summarize_again">Summarize again</string>
+@@ -36,4 +25,30 @@
+     <string name="fork_summary_by">Written by %1$s</string>
+     <string name="fork_show_transcript">Show the transcript</string>
+     <string name="fork_summary_model">Summary model</string>
++    <string name="fork_comments">My review</string>
++    <string name="fork_review_and_notes">My review and summary</string>
++    <string name="fork_comment">Add a comment</string>
++    <string name="fork_rating_1">Bad</string>
++    <string name="fork_rating_2">Meh</string>
++    <string name="fork_rating_3">OK</string>
++    <string name="fork_rating_4">Good</string>
++    <string name="fork_rating_5">Great</string>
++    <string name="fork_send">Send</string>
++    <string name="fork_with_moment">At this moment</string>
++    <string name="fork_at">At %1$s</string>
++    <string name="fork_edit">Edit</string>
++    <string name="fork_delete">Delete</string>
++    <string name="fork_delete_comment">Delete this comment?</string>
++    <string name="fork_comment_menu">Edit or delete</string>
++    <string name="fork_comments_empty">No comment yet.</string>
++    <string name="fork_waiting">Waiting for the server</string>
++    <string name="fork_offline">The server can\'t be reached. You can still rate and comment: it will be sent when the server is back.</string>
++    <string name="fork_steps">Step by step</string>
++    <string name="fork_arguments">Arguments</string>
++    <string name="fork_facts">Figures and names</string>
++    <string name="fork_conclusion">Conclusion</string>
++    <plurals name="fork_pending">
++        <item quantity="one">%d change waiting to be sent</item>
++        <item quantity="other">%d changes waiting to be sent</item>
++    </plurals>
+ </resources>
+diff --git a/app/src/test/java/com/github/libretube/fork/OutboxTest.kt b/app/src/test/java/com/github/libretube/fork/OutboxTest.kt
+new file mode 100644
+index 000000000..d89bcc422
+--- /dev/null
++++ b/app/src/test/java/com/github/libretube/fork/OutboxTest.kt
+@@ -0,0 +1,37 @@
++package com.github.libretube.fork
++
++import kotlinx.coroutines.runBlocking
++import okhttp3.ResponseBody.Companion.toResponseBody
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertThrows
++import org.junit.Test
++import retrofit2.HttpException
++import retrofit2.Response
++import java.io.IOException
++
++class OutboxTest {
++    private val requests = listOf("a", "b", "c").map { PendingRequest(it, "video", null, 0) }
++
++    private fun failingOn(path: String, error: Exception): List<String> {
++        val sent = mutableListOf<String>()
++        val thrown = assertThrows(error::class.java) {
++            runBlocking { sendAll(requests) { if (it.path == path) throw error else sent += it.path } }
++        }
++        assertEquals(error, thrown)
++        return sent
++    }
++
++    private fun http(code: Int) = HttpException(Response.error<Unit>(code, "".toResponseBody()))
++
++    @Test
++    fun aRefusedRequestDoesNotHoldBackTheOthers() {
++        assertEquals(listOf("a", "c"), failingOn("b", http(404)))
++    }
++
++    @Test
++    fun otherFailuresStopTheQueue() {
++        for (error in listOf(IOException(), http(401), http(502))) {
++            assertEquals(listOf("a"), failingOn("b", error))
++        }
++    }
++}
+-- 
+2.47.3
+
