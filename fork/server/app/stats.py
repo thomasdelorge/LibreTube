@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from .db import MARKED
 
 RATINGS = {1: "😡", 2: "😕", 3: "😐", 4: "🙂", 5: "🤩"}
+RATING_NAMES = {1: "Nul", 2: "Bof", 3: "Moyen", 4: "Bien", 5: "Excellent"}
 STATES = {"seen": "Vue", "started": "Commencée", "hidden": "Masquée", "unplayed": "Non lue"}
 PAGE_SIZE = 50
 
@@ -21,8 +22,12 @@ WITH total AS (
         MAX(started_at) AS last_view
     FROM view GROUP BY video_id
 ), entry AS (
-    SELECT video.*, COALESCE(total.watched_ms, 0) AS watched_ms, total.last_view, review.rating, review.comment,
-        (SELECT COUNT(*) FROM note WHERE note.video_id = video.id) AS notes,
+    SELECT video.*, COALESCE(total.watched_ms, 0) AS watched_ms, total.last_view, review.rating,
+        (SELECT COUNT(*) FROM comment WHERE comment.video_id = video.id) AS comments,
+        CASE WHEN duration_s > 0 THEN MIN(100, MAX(
+            COALESCE(total.max_position_ms, 0),
+            CASE WHEN video.position_ms = {MARKED} THEN 0 ELSE COALESCE(video.position_ms, 0) END
+        ) / 10 / duration_s) ELSE 0 END AS progress,
         EXISTS (SELECT 1 FROM summary WHERE summary.video_id = video.id) AS has_summary,
         CASE
             WHEN total.watched_ms > 0 THEN
@@ -55,12 +60,13 @@ def history(
     text: str = "",
     state: str = "",
     only: str = "",
+    channel: str = "",
     day: date | None = None,
     page: int = 1,
 ) -> tuple[list[sqlite3.Row], bool]:
     """Return one page of videos, last watched first and undated ones at the end, and whether there are more."""
     # a video that was only opened to read its transcript is not history
-    where = ["(state != 'unplayed' OR rating IS NOT NULL OR comment IS NOT NULL OR notes > 0 OR has_summary)"]
+    where = ["(state != 'unplayed' OR rating IS NOT NULL OR comments > 0 OR has_summary)"]
     params = []
     if text:
         pattern = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
@@ -70,9 +76,14 @@ def history(
         where.append("state = ?")
         params.append(state)
     if only == "rated":
-        where.append("(rating IS NOT NULL OR comment IS NOT NULL)")
-    elif only == "notes":
-        where.append("notes > 0")
+        where.append("rating IS NOT NULL")
+    elif only == "comments":
+        where.append("comments > 0")
+    elif only == "summary":
+        where.append("has_summary")
+    if channel:
+        where.append("channel = ?")
+        params.append(channel)
     if day:
         where.append(
             "EXISTS (SELECT 1 FROM view WHERE video_id = entry.id AND started_at >= ? AND started_at < ?)"
@@ -88,6 +99,42 @@ def history(
 
 def video(db: sqlite3.Connection, video_id: str) -> sqlite3.Row | None:
     return db.execute(f"{VIDEOS} SELECT * FROM entry WHERE id = ?", (video_id,)).fetchone()  # noqa: S608
+
+
+CHANNEL_SORTS = {
+    "videos": ("Nombre de vidéos", "videos"),
+    "time": ("Temps passé", "watched_ms"),
+    "seen": ("Part de vues", "1.0 * seen / videos"),
+    "hidden": ("Part de masquées", "1.0 * hidden / videos"),
+    "rating": ("Avis moyen", "rating"),
+    "recent": ("Dernière lecture", "last_view"),
+}
+MIN_VIDEOS = 3  # a share of one or two videos says nothing
+
+
+def channels(
+    db: sqlite3.Connection, *, sort: str = "videos", text: str = "", name: str | None = None
+) -> list[sqlite3.Row]:
+    column = CHANNEL_SORTS.get(sort, CHANNEL_SORTS["videos"])[1]
+    where, params = ["channel IS NOT NULL", "state != 'unplayed'"], []
+    if text:
+        where.append("instr(lower(channel), lower(?)) > 0")
+        params.append(text)
+    if name is not None:
+        where.append("channel = ?")
+        params.append(name)
+    having = f"HAVING videos >= {MIN_VIDEOS}" if sort in ("seen", "hidden") else ""
+    return db.execute(
+        f"""{VIDEOS} SELECT channel, COUNT(*) AS videos, SUM(state = 'seen') AS seen,
+            SUM(state = 'started') AS started, SUM(state = 'hidden') AS hidden,
+            SUM(watched_ms) AS watched_ms, AVG(rating) AS rating, COUNT(rating) AS rated,
+            MAX(last_view) AS last_view,
+            -- also covers videos from before the app measured time
+            SUM(CASE WHEN duration_s > 0 THEN duration_s * progress * 10 ELSE 0 END) AS played_ms
+        FROM entry WHERE {" AND ".join(where)} GROUP BY channel {having}
+        ORDER BY {column} IS NULL, {column} DESC, videos DESC, channel""",  # noqa: S608 - fixed fragments, bound values
+        params,
+    ).fetchall()
 
 
 def _streak(days: set[date], today: date) -> int:

@@ -1,53 +1,73 @@
 {% extends "base.html" %}
+{% import "_macros.html" as ui with context %}
 {% block title %}{{ video.title or video.id }}{% endblock %}
-{% macro at(seconds) %}<a class="time" href="https://www.youtube.com/watch?v={{ video.id }}&t={{ seconds }}s" rel="noreferrer">{{ seconds | clock }}</a>{% endmacro %}
+{% macro at(seconds) %}<a class="time" href="/video/{{ video.id }}?t={{ seconds }}#player">{{ seconds | clock }}</a>{% endmacro %}
 {% block main %}
 <article class="video">
-  <img class="cover" src="https://i.ytimg.com/vi/{{ video.id }}/mqdefault.jpg" alt="" width="320" height="180">
-  <h1>{{ video.title or video.id }}</h1>
-  <p class="muted">{{ video.channel or "Chaîne inconnue" }}{% if video.duration_s and video.duration_s > 0 %}, {{ video.duration_s | clock }}{% endif %}</p>
-  <p class="facts">
-    <span class="state {{ video.state }}">{{ STATES[video.state] }}</span>
-    {% if video.watched_ms %}<span>{{ video.watched_ms | duration }} passées dessus</span>{% endif %}
-  </p>
-  <p><a href="https://www.youtube.com/watch?v={{ video.id }}" rel="noreferrer">Ouvrir la vidéo</a></p>
+  <div class="top">
+    <div id="player" class="player">
+      {% if start is not none %}
+      <iframe src="https://www.youtube-nocookie.com/embed/{{ video.id }}?start={{ start }}&autoplay=1" title="Lecteur YouTube" allow="autoplay; encrypted-media; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+      {% else %}
+      <a href="/video/{{ video.id }}?t=0#player">{{ ui.thumb(video) }}<span class="play">Lire ici</span></a>
+      {% endif %}
+    </div>
+    <header class="card">
+      <h1>{{ video.title or video.id }}</h1>
+      <p>{% if video.channel %}<a href="/history?channel={{ video.channel | urlencode }}">{{ video.channel }}</a>{% else %}<span class="muted">Chaîne inconnue</span>{% endif %}</p>
+      <p class="facts">
+        {{ ui.state(video) }}
+        {% if video.duration_s and video.duration_s > 0 %}<span>Durée {{ video.duration_s | clock }}</span>{% endif %}
+        {% if video.watched_ms %}<span>{{ video.watched_ms | duration }} passées dessus</span>{% endif %}
+      </p>
+      <p><a href="https://www.youtube.com/watch?v={{ video.id }}" rel="noreferrer">Ouvrir sur YouTube</a></p>
+    </header>
+  </div>
 
-  {% if video.rating or video.comment %}
-  <section aria-labelledby="review">
-    <h2 id="review">Avis</h2>
-    {% if video.rating %}<p class="rating">{{ RATINGS[video.rating] }} <span class="muted">{{ video.rating }} sur 5</span></p>{% endif %}
-    {% if video.comment %}<p class="prose">{{ video.comment }}</p>{% endif %}
-  </section>
-  {% endif %}
+  <div class="side">
+    <section class="card mine" aria-labelledby="mine">
+      <h2 id="mine">Mon avis</h2>
+      {% if video.rating %}<p class="rating">{{ RATINGS[video.rating] }} <span>{{ RATING_NAMES[video.rating] }}</span></p>{% endif %}
+      {% for comment in comments %}
+      <div class="comment">{% if comment.position_s is not none %}{{ at(comment.position_s) }}{% endif %}<p class="prose">{{ comment.text }}</p></div>
+      {% endfor %}
+      {% if not video.rating and not comments %}<p class="muted">Ni note ni commentaire. Ils s'ajoutent depuis l'app.</p>{% endif %}
+    </section>
+    {% if chapters %}
+    <section class="card" aria-labelledby="chapters">
+      <h2 id="chapters">Chapitres <span class="muted">{{ chapters | length }}</span></h2>
+      <ol class="timed scroll" tabindex="0" aria-labelledby="chapters">{% for chapter in chapters %}<li>{{ at(chapter.start) }}<span>{{ chapter.title }}</span></li>{% endfor %}</ol>
+    </section>
+    {% endif %}
+  </div>
 
-  {% if notes %}
-  <section aria-labelledby="notes">
-    <h2 id="notes">Notes</h2>
-    <ul class="timed">{% for note in notes %}<li>{{ at(note.position_s) }}<span class="prose">{{ note.text }}</span></li>{% endfor %}</ul>
-  </section>
-  {% endif %}
-
-  {% if summary %}
-  <section aria-labelledby="summary">
-    <h2 id="summary">Résumé</h2>
-    <p class="prose">{{ summary.summary }}</p>
-    <ul class="timed">{% for point in summary.points %}<li>{{ at(point.start) }}<span>{{ point.text }}</span></li>{% endfor %}</ul>
-    <p class="muted small">Généré par {{ summary.model }}, peut contenir des erreurs.</p>
-  </section>
-  {% endif %}
-
-  {% if transcript %}
-  <details>
-    <summary>Transcript complet</summary>
-    <ul class="timed">{% for part in transcript %}<li>{{ at(part.start) }}<span>{{ part.text }}</span></li>{% endfor %}</ul>
-  </details>
-  {% endif %}
-
-  {% if views %}
-  <section aria-labelledby="views">
-    <h2 id="views">Lectures</h2>
-    <ul class="plain">{% for view in views %}<li>{{ view.started_at | local_day | long_date | capitalize }}, {{ view.watched_ms | duration }}</li>{% endfor %}</ul>
-  </section>
-  {% endif %}
+  <div class="rest">
+    <section class="card summary" aria-labelledby="summary">
+      <h2 id="summary">Résumé</h2>
+      {% if summary %}
+      <p class="intro">{{ summary.summary }}</p>
+      {% if summary.points %}
+      <h3>Déroulé</h3>
+      <ol class="steps">{% for point in summary.points %}<li>{{ at(point.start) }}<div>{% if point.title %}<h4>{{ point.title }}</h4>{% endif %}<p>{{ point.text }}</p></div></li>{% endfor %}</ol>
+      {% endif %}
+      {% if summary.arguments %}<h3>Arguments</h3><ul class="dots">{% for text in summary.arguments %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
+      {% if summary.facts %}<h3>Chiffres et noms</h3><ul class="dots">{% for text in summary.facts %}<li>{{ text }}</li>{% endfor %}</ul>{% endif %}
+      {% if summary.conclusion %}<h3>Conclusion</h3><p>{{ summary.conclusion }}</p>{% endif %}
+      <p class="muted small">Écrit par {{ summary.model }} à partir du transcript, peut contenir des erreurs.</p>
+      {% else %}<p class="muted">Pas encore de résumé. Il se demande depuis l'app, onglet « Résumé ».</p>{% endif %}
+    </section>
+    {% if transcript %}
+    <details class="card">
+      <summary>Transcript complet</summary>
+      <ul class="timed">{% for part in transcript %}<li>{{ at(part.start) }}<span>{{ part.text }}</span></li>{% endfor %}</ul>
+    </details>
+    {% endif %}
+    {% if views %}
+    <section class="card" aria-labelledby="views">
+      <h2 id="views">Lectures</h2>
+      <ul class="plain">{% for view in views %}<li>{{ view.started_at | local_day | long_date | capitalize }}, {{ view.watched_ms | duration }}</li>{% endfor %}</ul>
+    </section>
+    {% endif %}
+  </div>
 </article>
 {% endblock %}

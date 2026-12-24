@@ -10,7 +10,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("APP_TOKEN", TOKEN)
     monkeypatch.setenv("TZ", "Europe/Paris")
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    from app import youtube
     from app.main import app
+
+    monkeypatch.setattr(youtube, "fetch_chapters", lambda _: [])
 
     with TestClient(app, base_url="https://testserver", follow_redirects=False) as client:
         yield client

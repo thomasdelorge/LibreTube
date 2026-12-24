@@ -5,6 +5,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
+from uuid import uuid4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS video (
@@ -26,18 +27,21 @@ CREATE INDEX IF NOT EXISTS view_video ON view(video_id);
 CREATE INDEX IF NOT EXISTS view_started ON view(started_at);
 CREATE TABLE IF NOT EXISTS review (
     video_id TEXT PRIMARY KEY REFERENCES video(id),
-    rating INTEGER CHECK (rating BETWEEN 1 AND 5),
-    comment TEXT NOT NULL,
+    rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
     updated_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS note (
+CREATE TABLE IF NOT EXISTS comment (
     id TEXT PRIMARY KEY,
     video_id TEXT NOT NULL REFERENCES video(id),
-    position_s INTEGER NOT NULL,
+    position_s INTEGER,  -- NULL: about the whole video
     text TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS note_video ON note(video_id);
+CREATE INDEX IF NOT EXISTS comment_video ON comment(video_id);
+CREATE TABLE IF NOT EXISTS chapter (
+    video_id TEXT PRIMARY KEY REFERENCES video(id),
+    content TEXT NOT NULL  -- JSON list, empty if the video has none
+);
 CREATE TABLE IF NOT EXISTS transcript (
     video_id TEXT PRIMARY KEY REFERENCES video(id),
     language TEXT NOT NULL,
@@ -71,7 +75,30 @@ def init() -> None:
     (data_dir() / "backups").mkdir(parents=True, exist_ok=True)
     with closing(connect()) as conn:
         conn.execute("PRAGMA journal_mode = WAL")
+        _merge_notes(conn)
         conn.executescript(SCHEMA)
+
+
+def _merge_notes(conn: sqlite3.Connection) -> None:
+    """First version: one comment in the review, and notes apart. Both are comments now."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'note'").fetchone():
+        return
+    with conn:
+        conn.execute("BEGIN")  # all or nothing, tables included
+        conn.execute("ALTER TABLE review RENAME TO old_review")
+        for statement in SCHEMA.split(";"):
+            conn.execute(statement)
+        old = conn.execute("SELECT * FROM old_review").fetchall()
+        conn.execute("INSERT INTO comment SELECT id, video_id, position_s, text, created_at FROM note")
+        conn.executemany(
+            "INSERT INTO comment VALUES (?, ?, NULL, ?, ?)",
+            [(str(uuid4()), r["video_id"], r["comment"], r["updated_at"]) for r in old if r["comment"]],
+        )
+        conn.execute(
+            "INSERT INTO review SELECT video_id, rating, updated_at FROM old_review WHERE rating IS NOT NULL"
+        )
+        conn.execute("DROP TABLE old_review")
+        conn.execute("DROP TABLE note")
 
 
 def get_db() -> Iterator[sqlite3.Connection]:

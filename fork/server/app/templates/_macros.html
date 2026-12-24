@@ -1,0 +1,23 @@
+{% macro thumb(video) %}<span class="thumb {{ video.state }}">
+  <img src="https://i.ytimg.com/vi/{{ video.id }}/mqdefault.jpg" alt="" width="320" height="180" loading="lazy">
+  {% if video.state == "hidden" %}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5C6.5 5 2.7 9.3 1.5 12c1.2 2.7 5 7 10.5 7s9.3-4.3 10.5-7C21.3 9.3 17.5 5 12 5Zm0 11.5a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9Zm0-2.2a2.3 2.3 0 1 0 0-4.6 2.3 2.3 0 0 0 0 4.6Z"/></svg>
+  {% elif video.state != "unplayed" %}<progress max="100" value="{{ 100 if video.state == 'seen' else [video.progress, 2] | max }}" aria-hidden="true"></progress>{% endif %}
+</span>{% endmacro %}
+
+{% macro state(video) %}<span class="state {{ video.state }}">{{ STATES[video.state] }}{% if video.state == "started" and video.progress %} {{ [video.progress, 99] | min }}&nbsp;%{% endif %}</span>{% endmacro %}
+
+{% macro channel_stats(row) %}
+{% set seen = 100 * row.seen / row.videos %}{% set started = 100 * row.started / row.videos %}{% set hidden = 100 * row.hidden / row.videos %}
+<svg class="split" viewBox="0 0 100 1" preserveAspectRatio="none" aria-hidden="true"><rect class="seen" width="{{ seen }}" height="1"/><rect class="started" x="{{ seen }}" width="{{ started }}" height="1"/><rect class="hidden" x="{{ seen + started }}" width="{{ hidden }}" height="1"/></svg>
+<p class="shares">
+  <span class="seen">{{ seen | round | int }} % vues</span>
+  <span class="started">{{ started | round | int }} % commencées</span>
+  <span class="hidden">{{ hidden | round | int }} % masquées</span>
+</p>
+<dl class="facts">
+  <div><dt>Vidéos</dt><dd>{{ row.videos }}</dd></div>
+  {% if row.watched_ms %}<div><dt>Temps passé</dt><dd>{{ row.watched_ms | duration }}</dd></div>{% endif %}
+  {% if row.played_ms %}<div><dt>Contenu lu</dt><dd>{{ row.played_ms | duration }}</dd></div>{% endif %}
+  {% if row.rating %}<div><dt>Avis moyen</dt><dd>{{ RATINGS[row.rating | round | int] }} <span class="muted">{{ "%.1f" | format(row.rating) | replace(".", ",") }} ({{ row.rated }})</span></dd></div>{% endif %}
+</dl>
+{% endmacro %}

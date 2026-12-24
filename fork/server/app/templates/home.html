@@ -50,12 +50,13 @@
     <ol class="bars">
       {% for channel in channels %}
       <li>
-        <a href="/history?q={{ channel.channel | urlencode }}">{{ channel.channel }}</a>
+        <a href="/history?channel={{ channel.channel | urlencode }}">{{ channel.channel }}</a>
         <span>{{ channel.watched_ms | duration }}</span>
         <progress max="{{ channels[0].watched_ms }}" value="{{ channel.watched_ms }}" aria-label="{{ channel.channel }}"></progress>
       </li>
       {% endfor %}
     </ol>
+    <p><a href="/channels">Toutes les chaînes</a></p>
     {% else %}<p class="muted">Elles apparaîtront après quelques vidéos.</p>{% endif %}
   </section>
   <section aria-labelledby="ratings">
@@ -66,7 +67,7 @@
       <li><span>{{ emoji }}</span><span>{{ count }}</span><progress max="{{ rating_max }}" value="{{ count }}" aria-label="{{ emoji }}"></progress></li>
       {% endfor %}
     </ol>
-    {% else %}<p class="muted">Note une vidéo dans l'app avec le bouton « Notes ».</p>{% endif %}
+    {% else %}<p class="muted">Note une vidéo dans l'app avec le bouton « Mon avis ».</p>{% endif %}
   </section>
 </div>
 {% endblock %}

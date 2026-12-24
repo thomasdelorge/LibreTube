@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import api, auth, db, web
 
-CSP = "default-src 'none'; style-src 'self'; img-src 'self' https://i.ytimg.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+CSP = "default-src 'none'; style-src 'self'; img-src 'self' https://i.ytimg.com https://yt3.ggpht.com https://yt3.googleusercontent.com; frame-src https://www.youtube-nocookie.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 
 
 @asynccontextmanager

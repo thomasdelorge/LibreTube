@@ -12,7 +12,7 @@
   {% if request.url.path != "/login" %}
   <header class="bar">
     <nav aria-label="Pages">
-      {% for path, label in (("/", "Journal"), ("/history", "Historique"), ("/backups", "Sauvegardes")) %}
+      {% for path, label in (("/", "Journal"), ("/history", "Historique"), ("/channels", "Chaînes"), ("/backups", "Sauvegardes")) %}
       <a href="{{ path }}"{% if request.url.path == path %} aria-current="page"{% endif %}>{{ label }}</a>
       {% endfor %}
     </nav>

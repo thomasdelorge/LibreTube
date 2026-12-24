@@ -1,9 +1,12 @@
 {% extends "base.html" %}
+{% import "_macros.html" as ui with context %}
 {% block title %}Historique{% endblock %}
 {% block main %}
-<h1>{% if day %}{{ day | long_date | capitalize }}{% else %}Historique{% endif %}</h1>
+<h1>{% if day %}{{ day | long_date | capitalize }}{% elif channel %}{{ channel }}{% else %}Historique{% endif %}</h1>
+{% if stats %}<section class="card" aria-label="Statistiques de la chaîne">{{ ui.channel_stats(stats) }}</section>{% endif %}
 <form class="filters" method="get" action="/history">
   {% if day %}<input type="hidden" name="day" value="{{ day }}">{% endif %}
+  {% if channel %}<input type="hidden" name="channel" value="{{ channel }}">{% endif %}
   <label class="search"><span>Titre ou chaîne</span><input type="search" name="q" value="{{ q }}"></label>
   <label><span>État</span><select name="state">
     <option value="">Tous</option>
@@ -12,7 +15,8 @@
   <label><span>Contenu</span><select name="only">
     <option value="">Tout</option>
     <option value="rated"{% if only == "rated" %} selected{% endif %}>Avec un avis</option>
-    <option value="notes"{% if only == "notes" %} selected{% endif %}>Avec des notes</option>
+    <option value="comments"{% if only == "comments" %} selected{% endif %}>Avec un commentaire</option>
+    <option value="summary"{% if only == "summary" %} selected{% endif %}>Avec un résumé</option>
   </select></label>
   <button>Filtrer</button>
 </form>
@@ -33,15 +37,15 @@
 {% endif %}
   <li>
     <a href="/video/{{ video.id }}">
-      <img src="https://i.ytimg.com/vi/{{ video.id }}/mqdefault.jpg" alt="" width="320" height="180" loading="lazy">
+      {{ ui.thumb(video) }}
       <span class="text">
         <strong>{{ video.title or video.id }}</strong>
         <span class="muted">{{ video.channel or "Chaîne inconnue" }}</span>
         <span class="facts">
-          <span class="state {{ video.state }}">{{ STATES[video.state] }}</span>
+          {{ ui.state(video) }}
           {% if video.watched_ms %}<span>{{ video.watched_ms | duration }}</span>{% endif %}
           {% if video.rating %}<span>{{ RATINGS[video.rating] }}</span>{% endif %}
-          {% if video.notes %}<span>{{ video.notes }} note{{ "s" if video.notes > 1 }}</span>{% endif %}
+          {% if video.comments %}<span>{{ video.comments }} commentaire{{ "s" if video.comments > 1 }}</span>{% endif %}
           {% if video.has_summary %}<span>Résumé</span>{% endif %}
         </span>
       </span>

@@ -39,14 +39,14 @@ class View(Video):
     max_position_ms: Millis
 
 
-class Review(Video):
-    rating: int | None = Field(None, ge=1, le=5)
-    comment: str = Field("", max_length=10_000)
+class Rating(Video):
+    rating: int | None = Field(ge=1, le=5)
 
 
-class Note(Video):
-    position_s: int = Field(ge=0, lt=2**31)
+class Comment(Video):
+    position_s: int | None = Field(ge=0, lt=2**31)
     text: str = Field(min_length=1, max_length=10_000)
+    created_at: Millis
 
 
 class SummaryRequest(Video):
@@ -92,43 +92,46 @@ def post_views(views: Annotated[list[View], Field(max_length=500)], db: Db) -> N
 
 @router.get("/videos/{video_id}")
 def get_video(video_id: VideoId, db: Db) -> dict:
-    review = db.execute("SELECT rating, comment FROM review WHERE video_id = ?", (video_id,)).fetchone()
-    notes = db.execute(
-        "SELECT id, position_s, text FROM note WHERE video_id = ? ORDER BY position_s, created_at",
-        (video_id,),
-    ).fetchall()
+    review = db.execute("SELECT rating FROM review WHERE video_id = ?", (video_id,)).fetchone()
     return {
         "rating": review["rating"] if review else None,
-        "comment": review["comment"] if review else "",
-        "notes": [dict(note) for note in notes],
+        "comments": [dict(row) for row in read_comments(db, video_id)],
         "summary": read_summary(db, video_id),
     }
 
 
-@router.put("/videos/{video_id}/review", status_code=204)
-def put_review(video_id: VideoId, review: Review, db: Db) -> None:
-    save_video(db, video_id, review.title, review.channel, review.duration_s)
-    if review.rating is None and not review.comment:
+def read_comments(db: sqlite3.Connection, video_id: str) -> list[sqlite3.Row]:
+    """General comments first, then along the video."""
+    return db.execute(
+        "SELECT id, position_s, text, created_at FROM comment WHERE video_id = ? ORDER BY position_s, created_at",
+        (video_id,),
+    ).fetchall()
+
+
+@router.put("/videos/{video_id}/rating", status_code=204)
+def put_rating(video_id: VideoId, body: Rating, db: Db) -> None:
+    save_video(db, video_id, body.title, body.channel, body.duration_s)
+    if body.rating is None:
         db.execute("DELETE FROM review WHERE video_id = ?", (video_id,))
-        return
+    else:
+        db.execute(
+            "INSERT OR REPLACE INTO review VALUES (?, ?, ?)", (video_id, body.rating, int(time.time() * 1000))
+        )
+
+
+@router.put("/videos/{video_id}/comments/{comment_id}", status_code=204)
+def put_comment(video_id: VideoId, comment_id: UUID, body: Comment, db: Db) -> None:
+    save_video(db, video_id, body.title, body.channel, body.duration_s)
     db.execute(
-        "INSERT OR REPLACE INTO review VALUES (?, ?, ?, ?)",
-        (video_id, review.rating, review.comment, int(time.time() * 1000)),
+        """INSERT INTO comment VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET
+            text = excluded.text, position_s = excluded.position_s""",
+        (str(comment_id), video_id, body.position_s, body.text, body.created_at),
     )
 
 
-@router.put("/videos/{video_id}/notes/{note_id}", status_code=204)
-def put_note(video_id: VideoId, note_id: UUID, note: Note, db: Db) -> None:
-    save_video(db, video_id, note.title, note.channel, note.duration_s)
-    db.execute(
-        "INSERT INTO note VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET text = excluded.text",
-        (str(note_id), video_id, note.position_s, note.text, int(time.time() * 1000)),
-    )
-
-
-@router.delete("/videos/{video_id}/notes/{note_id}", status_code=204)
-def delete_note(video_id: VideoId, note_id: UUID, db: Db) -> None:
-    db.execute("DELETE FROM note WHERE id = ? AND video_id = ?", (str(note_id), video_id))
+@router.delete("/videos/{video_id}/comments/{comment_id}", status_code=204)
+def delete_comment(video_id: VideoId, comment_id: UUID, db: Db) -> None:
+    db.execute("DELETE FROM comment WHERE id = ? AND video_id = ?", (str(comment_id), video_id))
 
 
 def read_summary(db: sqlite3.Connection, video_id: str) -> dict | None:
@@ -159,6 +162,27 @@ def _transcript(db: sqlite3.Connection, video_id: str) -> list[dict]:
     return youtube.merge(segments)
 
 
+def read_chapters(db: sqlite3.Connection, video_id: str) -> list[dict]:
+    """Chapters from the cache, or from YouTube the first time."""
+    if row := db.execute("SELECT content FROM chapter WHERE video_id = ?", (video_id,)).fetchone():
+        return json.loads(row["content"])
+    try:
+        chapters = youtube.fetch_chapters(video_id)
+    except youtube.ChaptersError:
+        return []  # not stored, so the next visit tries again
+    save_video(db, video_id)
+    db.execute(
+        "INSERT OR REPLACE INTO chapter VALUES (?, ?)", (video_id, json.dumps(chapters, ensure_ascii=False))
+    )
+    db.commit()
+    return chapters
+
+
+@router.get("/videos/{video_id}/chapters")
+def get_chapters(video_id: VideoId, db: Db) -> list[dict]:
+    return read_chapters(db, video_id)
+
+
 @router.get("/videos/{video_id}/transcript")
 def get_transcript(video_id: VideoId, db: Db) -> list[dict]:
     return _transcript(db, video_id)
@@ -168,7 +192,7 @@ def get_transcript(video_id: VideoId, db: Db) -> list[dict]:
 def post_summary(video_id: VideoId, body: SummaryRequest, db: Db) -> dict:
     segments = _transcript(db, video_id)
     try:
-        summary = llm.summarize(body.title, segments, body.model)
+        summary = llm.summarize(body.title, segments, read_chapters(db, video_id), body.model)
     except llm.LlmError as error:
         raise HTTPException(502, str(error)) from error
     save_video(db, video_id, body.title, body.channel, body.duration_s)

@@ -6,12 +6,12 @@ from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 from . import auth, backups, stats
-from .api import Db, VideoId, read_transcript
+from .api import Db, VideoId, read_chapters, read_comments, read_summary, read_transcript
 
 MONTHS = [
     "janvier",
@@ -58,7 +58,12 @@ templates.env.filters |= {
     "local_day": stats.local_day,
     "month": lambda day: MONTHS_SHORT[day.month - 1],
 }
-templates.env.globals |= {"RATINGS": stats.RATINGS, "STATES": stats.STATES}
+templates.env.globals |= {
+    "RATINGS": stats.RATINGS,
+    "RATING_NAMES": stats.RATING_NAMES,
+    "STATES": stats.STATES,
+    "SORTS": stats.CHANNEL_SORTS,
+}
 
 
 @public.get("/login")
@@ -93,7 +98,14 @@ def home(request: Request, db: Db) -> HTMLResponse:
 
 @router.get("/history")
 def history(
-    request: Request, db: Db, q: str = "", state: str = "", only: str = "", day: str = "", page: int = 1
+    request: Request,
+    db: Db,
+    q: str = "",
+    state: str = "",
+    only: str = "",
+    channel: str = "",
+    day: str = "",
+    page: int = 1,
 ) -> HTMLResponse:
     try:
         chosen_day = date.fromisoformat(day) if day else None
@@ -102,31 +114,62 @@ def history(
     if chosen_day and not 2000 <= chosen_day.year <= 2100:  # the limits of the calendar overflow
         chosen_day = None
     page = min(max(page, 1), 100_000)
-    rows, more = stats.history(db, text=q.strip(), state=state, only=only, day=chosen_day, page=page)
-    query = urlencode({k: v for k, v in {"q": q, "state": state, "only": only, "day": day}.items() if v})
-    context = {"rows": rows, "more": more, "page": page, "query": query, "day": chosen_day}
-    return templates.TemplateResponse(
-        request, "history.html", context | {"q": q, "state": state, "only": only}
+    rows, more = stats.history(
+        db, text=q.strip(), state=state, only=only, channel=channel, day=chosen_day, page=page
     )
+    filters = {"q": q, "state": state, "only": only, "channel": channel}
+    context = filters | {
+        "rows": rows,
+        "more": more,
+        "page": page,
+        "query": urlencode({k: v for k, v in (filters | {"day": day}).items() if v}),
+        "day": chosen_day,
+        "stats": next(iter(stats.channels(db, name=channel)), None) if channel else None,
+    }
+    return templates.TemplateResponse(request, "history.html", context)
+
+
+@router.get("/channels")
+def channels(
+    request: Request, db: Db, q: str = "", sort: str = "videos", subscribed: bool = False, full: bool = False
+) -> HTMLResponse:
+    # the history only knows the names, so a renamed channel is not recognised
+    names = {item["name"] for item in backups.latest()["subscriptions"]}
+    rows = [
+        row
+        for row in stats.channels(db, sort=sort, text=q.strip())
+        if not subscribed or row["channel"] in names
+    ]
+    context = {
+        "rows": rows if full else rows[:40],
+        "total": len(rows),
+        "query": urlencode({"q": q, "sort": sort, "subscribed": int(subscribed), "full": 1}),
+        "names": names,
+        "q": q,
+        "sort": sort,
+        "subscribed": subscribed,
+    }
+    return templates.TemplateResponse(request, "channels.html", context)
 
 
 @router.get("/video/{video_id}")
-def video_page(request: Request, video_id: VideoId, db: Db) -> HTMLResponse:
+def video_page(
+    request: Request, video_id: VideoId, db: Db, t: Annotated[int | None, Query(ge=0, lt=10**6)] = None
+) -> HTMLResponse:
+    """With `t`, the player is loaded and starts there. Without it, nothing is asked to YouTube's player."""
     video = stats.video(db, video_id)
     if video is None:
         raise HTTPException(404)
-    summary = db.execute("SELECT model, content FROM summary WHERE video_id = ?", (video_id,)).fetchone()
     context = {
         "video": video,
         "views": db.execute(
             "SELECT started_at, watched_ms FROM view WHERE video_id = ? ORDER BY started_at DESC", (video_id,)
         ).fetchall(),
-        "notes": db.execute(
-            "SELECT position_s, text FROM note WHERE video_id = ? ORDER BY position_s, created_at",
-            (video_id,),
-        ).fetchall(),
-        "summary": summary and {"model": summary["model"], **json.loads(summary["content"])},
+        "comments": read_comments(db, video_id),
+        "summary": read_summary(db, video_id),
+        "chapters": read_chapters(db, video_id),
         "transcript": read_transcript(db, video_id),
+        "start": t,
     }
     return templates.TemplateResponse(request, "video.html", context)
 
@@ -144,3 +187,16 @@ def backup_file(name: str) -> Response:
         raise HTTPException(404)
     headers = {"Content-Disposition": f'attachment; filename="libretube-backup-{name}.json"'}
     return Response(content, media_type="application/json", headers=headers)
+
+
+@router.get("/backups/{name}")
+def backup_page(request: Request, name: str, db: Db) -> HTMLResponse:
+    content = backups.load(name)
+    if content is None:
+        raise HTTPException(404)
+    context = backups.describe(json.loads(content)) | {
+        "name": name,
+        "date": backups.date_of(name).astimezone(stats.zone()),
+        "watched": {row["channel"]: row for row in stats.channels(db)},
+    }
+    return templates.TemplateResponse(request, "backup.html", context)

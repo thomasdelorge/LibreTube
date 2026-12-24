@@ -31,9 +31,10 @@ def test_api_refuses_without_the_token(client, header):
         ("PUT", "/api/backups"),
         ("POST", "/api/views"),
         ("GET", f"/api/videos/{A}"),
-        ("PUT", f"/api/videos/{A}/review"),
-        ("PUT", f"/api/videos/{A}/notes/{uuid4()}"),
-        ("DELETE", f"/api/videos/{A}/notes/{uuid4()}"),
+        ("PUT", f"/api/videos/{A}/rating"),
+        ("PUT", f"/api/videos/{A}/comments/{uuid4()}"),
+        ("DELETE", f"/api/videos/{A}/comments/{uuid4()}"),
+        ("GET", f"/api/videos/{A}/chapters"),
         ("GET", f"/api/videos/{A}/transcript"),
         ("POST", f"/api/videos/{A}/summary"),
     ]:
@@ -100,27 +101,70 @@ def test_missing_metadata_does_not_erase_known_metadata(browser):
     assert "Titre" in browser.get(f"/video/{A}").text
 
 
-def test_review_and_notes(app_client):
+def test_rating_and_comments(app_client):
     url = f"/api/videos/{A}"
-    assert app_client.get(url).json() == {"rating": None, "comment": "", "notes": [], "summary": None}
-    assert app_client.put(f"{url}/review", json={"rating": 4, "comment": " bien "}).status_code == 204
-    assert app_client.put(f"{url}/review", json={"rating": 6}).status_code == 422
+    assert app_client.get(url).json() == {"rating": None, "comments": [], "summary": None}
+    assert app_client.put(f"{url}/rating", json={"rating": 4}).status_code == 204
+    assert app_client.put(f"{url}/rating", json={"rating": 6}).status_code == 422
+    assert app_client.put(f"{url}/rating", json={}).status_code == 422
 
-    late, early = str(uuid4()), str(uuid4())
-    app_client.put(f"{url}/notes/{late}", json={"position_s": 90, "text": "b"})
-    app_client.put(f"{url}/notes/{early}", json={"position_s": 10, "text": "a"})
-    app_client.put(f"{url}/notes/{early}", json={"position_s": 10, "text": "a2"})  # sent twice
-    assert app_client.put(f"{url}/notes/{uuid4()}", json={"position_s": 1, "text": "  "}).status_code == 422
+    def put(comment_id, position, text):
+        body = {"position_s": position, "text": text, "created_at": 5}
+        return app_client.put(f"{url}/comments/{comment_id}", json=body).status_code
+
+    late, early, general = str(uuid4()), str(uuid4()), str(uuid4())
+    assert put(late, 90, " b ") == 204
+    assert put(early, 10, "a") == 204
+    assert put(early, 10, "a2") == 204  # sent twice
+    assert put(general, None, "c") == 204
+    assert put(uuid4(), 1, "  ") == 422
     video = app_client.get(url).json()
-    assert (video["rating"], video["comment"]) == (4, "bien")
-    assert [(n["position_s"], n["text"]) for n in video["notes"]] == [(10, "a2"), (90, "b")]
+    assert video["rating"] == 4
+    assert [(c["position_s"], c["text"]) for c in video["comments"]] == [(None, "c"), (10, "a2"), (90, "b")]
 
-    app_client.delete(f"/api/videos/{B}/notes/{late}")  # another video: nothing happens
-    assert len(app_client.get(url).json()["notes"]) == 2
-    app_client.delete(f"{url}/notes/{late}")
-    assert len(app_client.get(url).json()["notes"]) == 1
-    app_client.put(f"{url}/review", json={"rating": None, "comment": ""})
+    app_client.delete(f"/api/videos/{B}/comments/{late}")  # another video: nothing happens
+    assert len(app_client.get(url).json()["comments"]) == 3
+    app_client.delete(f"{url}/comments/{late}")
+    assert len(app_client.get(url).json()["comments"]) == 2
+    app_client.put(f"{url}/rating", json={"rating": None})
     assert app_client.get(url).json()["rating"] is None
+
+
+def test_chapters_are_cached_but_failures_are_not(app_client, monkeypatch):
+    chapters = [{"start": 0, "title": "Intro"}]
+    answers = [youtube.ChaptersError("x"), chapters]
+    calls = []
+
+    def fetch(video_id):
+        calls.append(video_id)
+        result = answers.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(youtube, "fetch_chapters", fetch)
+    url = f"/api/videos/{A}/chapters"
+    assert [app_client.get(url).json() for _ in range(3)] == [[], chapters, chapters]
+    assert len(calls) == 2
+
+
+def test_chapters_are_read_from_the_page():
+    def marker(title, start):
+        return {
+            "macroMarkersListItemRenderer": {
+                "title": {"simpleText": title},
+                "onTap": {"watchEndpoint": {"startTimeSeconds": start}},
+            }
+        }
+
+    data = json.dumps({"a": [marker("Intro; </b>", 0), marker("Suite", 65)], "b": marker("Suite", 65)})
+    page = f"<script>var ytInitialData = {data};</script>"
+    assert youtube.parse_chapters(page) == [
+        {"start": 0, "title": "Intro; </b>"},
+        {"start": 65, "title": "Suite"},
+    ]
+    with pytest.raises(youtube.ChaptersError):
+        youtube.parse_chapters("<html>consent</html>")
 
 
 def test_transcript_is_cached(app_client, monkeypatch):
@@ -155,11 +199,20 @@ def answer(monkeypatch, status=200, content=""):
 
 
 def test_summary_is_stored_and_replaced(app_client, monkeypatch):
-    content = {"summary": "S", "points": [{"start": 40, "text": "P"}, {"start": 9999, "text": "hors vidéo"}]}
+    point = {"start": 40, "title": "T", "text": "P"}
+    content = {
+        "summary": "S",
+        "points": [point, point | {"start": 9999}],  # the second one is after the end
+        "arguments": ["a"],
+        "facts": [],
+        "conclusion": "C",
+    }
     sent = answer(monkeypatch, content=json.dumps(content))
+    monkeypatch.setattr(youtube, "fetch_chapters", lambda _: [{"start": 0, "title": "Mon chapitre"}])
     url = f"/api/videos/{A}"
     result = app_client.post(f"{url}/summary", json={}).json()
-    assert result == {"model": llm.DEFAULT_MODEL, "summary": "S", "points": [{"start": 40, "text": "P"}]}
+    assert result == content | {"model": llm.DEFAULT_MODEL, "points": [point]}
+    assert "Mon chapitre" in json.dumps(sent[0], ensure_ascii=False)
     app_client.post(f"{url}/summary", json={"model": "other/model"})
     assert [s["model"] for s in sent] == [llm.DEFAULT_MODEL, "other/model"]
     assert app_client.get(url).json()["summary"]["model"] == "other/model"

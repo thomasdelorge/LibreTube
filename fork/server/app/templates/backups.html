@@ -3,10 +3,10 @@
 {% block main %}
 <h1>Sauvegardes</h1>
 {% if files %}
-<p>Pour restaurer : télécharge un fichier sur le téléphone, puis dans l'app ouvre Réglages, Sauvegarde et restauration, Restaurer.</p>
+<p>Ouvre une sauvegarde pour voir ses abonnements, groupes et playlists. Pour restaurer : télécharge un fichier sur le téléphone, puis dans l'app ouvre Réglages, Sauvegarde et restauration, Restaurer.</p>
 <ul class="files">
   {% for file in files %}
-  <li><a href="/backups/{{ file.name }}.json" download>{{ file.date.date() | long_date | capitalize }} à {{ file.date.strftime("%H:%M") }}</a> <span class="muted">{{ (file.size / 1024) | round | int }} Ko</span></li>
+  <li><a href="/backups/{{ file.name }}">{{ file.date.date() | long_date | capitalize }} à {{ file.date.strftime("%H:%M") }}</a> <span class="muted">{{ (file.size / 1024) | round | int }} Ko</span> <a href="/backups/{{ file.name }}.json" download>Télécharger</a></li>
   {% endfor %}
 </ul>
 {% else %}

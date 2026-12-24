@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% import "_macros.html" as ui with context %}
+{% block title %}Chaînes{% endblock %}
+{% block main %}
+<h1>Chaînes</h1>
+<form class="filters" method="get" action="/channels">
+  <label class="search"><span>Chaîne</span><input type="search" name="q" value="{{ q }}"></label>
+  <label><span>Trier par</span><select name="sort">
+    {% for value, (label, _) in SORTS.items() %}<option value="{{ value }}"{% if value == sort %} selected{% endif %}>{{ label }}</option>{% endfor %}
+  </select></label>
+  <label class="check"><input type="checkbox" name="subscribed" value="1"{% if subscribed %} checked{% endif %}><span>Abonnements seulement</span></label>
+  <button>Afficher</button>
+</form>
+<p class="muted small">« Temps passé » est mesuré par l'app depuis qu'elle est reliée au serveur. « Contenu lu » est estimé avec la position atteinte dans chaque vidéo, et compte aussi l'ancien historique.{% if sort in ("seen", "hidden") %} Ce tri ne garde que les chaînes avec 3 vidéos ou plus.{% endif %}</p>
+{% if rows %}
+<ul class="cards">
+  {% for row in rows %}
+  <li class="card">
+    <h2><a href="/history?channel={{ row.channel | urlencode }}">{{ row.channel }}</a>{% if row.channel in names %} <span class="tag">Abonné</span>{% endif %}</h2>
+    {{ ui.channel_stats(row) }}
+  </li>
+  {% endfor %}
+</ul>
+{% if total > rows | length %}<p><a class="button" href="/channels?{{ query }}">Afficher les {{ total }} chaînes</a></p>{% endif %}
+{% else %}<p class="muted">Aucune chaîne ne correspond.</p>{% endif %}
+{% endblock %}

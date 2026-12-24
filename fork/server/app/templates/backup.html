@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Sauvegarde{% endblock %}
+{% block main %}
+<p><a href="/backups">Toutes les sauvegardes</a></p>
+<h1>Sauvegarde du {{ date.date() | long_date }} à {{ date.strftime("%H:%M") }}</h1>
+<p><a class="button" href="/backups/{{ name }}.json" download>Télécharger le fichier</a></p>
+<dl class="figures">
+  <div><dt>Abonnements</dt><dd>{{ subscriptions | length }}</dd></div>
+  <div><dt>Groupes</dt><dd>{{ groups | length }}</dd></div>
+  <div><dt>Playlists</dt><dd>{{ playlists | length }}</dd></div>
+  <div><dt>Vidéos dans l'historique</dt><dd>{{ history }}</dd></div>
+  <div><dt>Positions de lecture</dt><dd>{{ positions }}</dd></div>
+</dl>
+
+<section aria-labelledby="subscriptions">
+  <h2 id="subscriptions">Abonnements</h2>
+  {% if groups %}<p class="tags">{% for group in groups %}<span class="tag">{{ group.name }} <b>{{ group.count }}</b></span>{% endfor %}</p>{% endif %}
+  {% if subscriptions %}
+  <ul class="cards small-cards">
+    {% for item in subscriptions %}{% set row = watched.get(item.name) %}
+    <li class="card channel">
+      {% if item.avatar %}<img src="{{ item.avatar }}" alt="" width="48" height="48" loading="lazy">{% else %}<span class="avatar"></span>{% endif %}
+      <div>
+        <h3><a href="https://www.youtube.com/channel/{{ item.id }}" rel="noreferrer">{{ item.name }}</a></h3>
+        <p>{% if row %}<a href="/history?channel={{ item.name | urlencode }}">{{ row.videos }} vidéo{{ "s" if row.videos > 1 }}</a>, {{ (100 * row.seen / row.videos) | round | int }} % vues{% else %}<span class="muted">Jamais regardée</span>{% endif %}</p>
+        {% if item.groups %}<p class="tags">{% for group in item.groups %}<span class="tag">{{ group }}</span>{% endfor %}</p>{% endif %}
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}<p class="muted">Aucun abonnement dans cette sauvegarde.</p>{% endif %}
+</section>
+
+{% if playlists %}
+<section aria-labelledby="playlists">
+  <h2 id="playlists">Playlists</h2>
+  {% for playlist in playlists %}
+  <details class="card">
+    <summary>{{ playlist.name }} <span class="muted">{{ playlist.videos | length }} vidéo{{ "s" if playlist.videos | length > 1 }}</span></summary>
+    <ul class="plain">{% for video in playlist.videos %}<li><a href="https://www.youtube.com/watch?v={{ video.id }}" rel="noreferrer">{{ video.title }}</a>{% if video.channel %} <span class="muted">{{ video.channel }}</span>{% endif %}</li>{% endfor %}</ul>
+  </details>
+  {% endfor %}
+</section>
+{% endif %}
+
+<section aria-labelledby="other">
+  <h2 id="other">Réglages et recherches</h2>
+  <details class="card">
+    <summary>Réglages de l'app <span class="muted">{{ preferences | length }}</span></summary>
+    <table><tbody>{% for key, value in preferences %}<tr><th scope="row">{{ key }}</th><td>{{ value }}</td></tr>{% endfor %}</tbody></table>
+  </details>
+  {% if searches %}
+  <details class="card">
+    <summary>Recherches <span class="muted">{{ searches | length }}</span></summary>
+    <ul class="plain">{% for query in searches %}<li>{{ query }}</li>{% endfor %}</ul>
+  </details>
+  {% endif %}
+</section>
+{% endblock %}
