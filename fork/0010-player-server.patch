@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 24 Dec 2026 15:14:54 +0100
+Subject: [PATCH 10/11] feat(player): prepare the transcript, send the
+ description and ask for a review
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../java/com/github/libretube/fork/Backend.kt |  4 ++
+ .../github/libretube/fork/BackendSettings.kt  |  9 ++++
+ .../com/github/libretube/fork/ReviewPrompt.kt | 21 +++++++++
+ .../com/github/libretube/fork/VideoOpened.kt  | 47 +++++++++++++++++++
+ .../libretube/services/OnlinePlayerService.kt |  3 ++
+ .../libretube/ui/fragments/PlayerFragment.kt  | 20 ++++++++
+ app/src/main/res/values-fr/fork_strings.xml   |  2 +
+ app/src/main/res/values/fork_strings.xml      |  2 +
+ .../main/res/xml/import_export_settings.xml   |  7 +++
+ 9 files changed, 115 insertions(+)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/ReviewPrompt.kt
+ create mode 100644 app/src/main/java/com/github/libretube/fork/VideoOpened.kt
+
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index fa29e3add..5e273ec1d 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -110,6 +110,9 @@ interface BackendApi {
+     @DELETE
+     suspend fun delete(@Url path: String)
+ 
++    @POST("api/videos/{id}/transcript")
++    suspend fun prefetchTranscript(@Path("id") videoId: String, @Body video: VideoUpload)
++
+     @GET("api/videos/{id}/transcript")
+     suspend fun getTranscript(@Path("id") videoId: String): List<TimedText>
+ 
+@@ -131,6 +134,7 @@ object Backend : PreferenceDataStore() {
+     const val LAST_BACKUP = "last_backup"
+     const val LAST_ERROR = "last_error"
+     const val LAST_SYNC = "last_sync"
++    const val ASK_REVIEW = "ask_review"
+ 
+     val prefs by lazy {
+         LibreTubeApp.instance.getSharedPreferences("fork_backend", Context.MODE_PRIVATE)
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSettings.kt b/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+index 1a284df49..46a0d4e73 100644
+--- a/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
++++ b/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+@@ -9,6 +9,7 @@ import androidx.lifecycle.lifecycleScope
+ import androidx.preference.EditTextPreference
+ import androidx.preference.Preference
+ import androidx.preference.PreferenceFragmentCompat
++import androidx.preference.SwitchPreferenceCompat
+ import com.github.libretube.R
+ import com.github.libretube.extensions.toastFromMainThread
+ import kotlinx.coroutines.Dispatchers
+@@ -58,6 +59,14 @@ fun PreferenceFragmentCompat.setupBackendSettings() {
+     model.bindToBackend(Backend.MODEL, Backend.DEFAULT_MODEL)
+     model.summaryProvider = Preference.SummaryProvider<EditTextPreference> { Backend.summaryModel }
+ 
++    findPreference<SwitchPreferenceCompat>("fork_ask_review")?.apply {
++        isChecked = Backend.prefs.getBoolean(Backend.ASK_REVIEW, true)
++        setOnPreferenceChangeListener { _, value ->
++            Backend.prefs.edit { putBoolean(Backend.ASK_REVIEW, value as Boolean) }
++            true
++        }
++    }
++
+     showStatus()
+     lifecycleScope.launch {
+         Outbox.countPending().collect {
+diff --git a/app/src/main/java/com/github/libretube/fork/ReviewPrompt.kt b/app/src/main/java/com/github/libretube/fork/ReviewPrompt.kt
+new file mode 100644
+index 000000000..667245bb2
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/ReviewPrompt.kt
+@@ -0,0 +1,21 @@
++package com.github.libretube.fork
++
++import java.io.IOException
++import kotlinx.coroutines.withTimeoutOrNull
++import retrofit2.HttpException
++
++/**
++ * Whether to open "My review" when a video ends: only if it has none yet.
++ */
++suspend fun shouldAskReview(videoId: String): Boolean {
++    if (!Backend.isConfigured || !Backend.prefs.getBoolean(Backend.ASK_REVIEW, true)) return false
++    // a slow server must not open the sheet long after the end
++    val state = try {
++        withTimeoutOrNull(3000) { Outbox.refresh(videoId) }
++    } catch (_: IOException) {
++        null
++    } catch (_: HttpException) {
++        null
++    } ?: Outbox.cached(videoId)
++    return state == null || (state.rating == null && state.comments.isEmpty())
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/VideoOpened.kt b/app/src/main/java/com/github/libretube/fork/VideoOpened.kt
+new file mode 100644
+index 000000000..92c3d371a
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/VideoOpened.kt
+@@ -0,0 +1,47 @@
++package com.github.libretube.fork
++
++import android.util.Log
++import androidx.core.text.HtmlCompat
++import com.github.libretube.api.JsonHelper
++import com.github.libretube.api.obj.Streams
++import com.github.libretube.helpers.PlayerHelper
++import kotlinx.coroutines.CancellationException
++import kotlinx.serialization.Serializable
++
++@Serializable
++data class VideoUpload(val title: String?, val channel: String?, val duration_s: Long?)
++
++@Serializable
++data class DescriptionUpload(
++    val title: String?,
++    val channel: String?,
++    val duration_s: Long?,
++    val description: String
++)
++
++private const val MAX_DESCRIPTION = 20_000
++
++/**
++ * Give the server what it keeps about a video that is played. Failures are silent.
++ */
++suspend fun sendOpenedVideo(videoId: String, streams: Streams) {
++    // nothing is told about what is watched when the history is off
++    if (!Backend.isConfigured || !PlayerHelper.watchHistoryEnabled) return
++    val duration = streams.duration.takeIf { it > 0 }
++
++    val description = HtmlCompat.fromHtml(streams.description, HtmlCompat.FROM_HTML_MODE_COMPACT)
++        .toString().trim().take(MAX_DESCRIPTION)
++    if (description.isNotEmpty()) {
++        val body = DescriptionUpload(streams.title, streams.uploader, duration, description)
++        // queued, so it also leaves when the network comes back
++        Outbox.save(videoId, "api/videos/$videoId/description", JsonHelper.json.encodeToString(body)) { it }
++    }
++
++    try {
++        Backend.api.prefetchTranscript(videoId, VideoUpload(streams.title, streams.uploader, duration))
++    } catch (e: CancellationException) {
++        throw e
++    } catch (e: Exception) {
++        Log.d("VideoOpened", "no transcript prefetch: $e")
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/services/OnlinePlayerService.kt b/app/src/main/java/com/github/libretube/services/OnlinePlayerService.kt
+index 1ac0d0d06..c99a55573 100644
+--- a/app/src/main/java/com/github/libretube/services/OnlinePlayerService.kt
++++ b/app/src/main/java/com/github/libretube/services/OnlinePlayerService.kt
+@@ -18,6 +18,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
+ import androidx.media3.extractor.ExtractorsFactory
+ import androidx.media3.extractor.text.DefaultSubtitleParserFactory
+ import androidx.media3.extractor.text.SubtitleExtractor
++import com.github.libretube.fork.sendOpenedVideo
+ import com.github.libretube.R
+ import com.github.libretube.api.MediaServiceRepository
+ import com.github.libretube.api.SubscriptionHelper
+@@ -147,6 +148,8 @@ open class OnlinePlayerService : AbstractPlayerService() {
+                 }
+             } ?: return@launch
+ 
++            streams?.let { scope.launch(Dispatchers.IO) { sendOpenedVideo(videoId, it) } }
++
+             streams?.toStreamItem(videoId)?.let {
+                 // save the current stream to the queue
+                 PlayingQueue.updateCurrent(it)
+diff --git a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+index ab154dbe4..52442061a 100644
+--- a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
++++ b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+@@ -71,6 +71,7 @@ import com.github.libretube.extensions.toID
+ import com.github.libretube.extensions.togglePlayPauseState
+ import com.github.libretube.extensions.updateIfChanged
+ import com.github.libretube.fork.NotesSheet
++import com.github.libretube.fork.shouldAskReview
+ import com.github.libretube.fork.PlaybackHost
+ import com.github.libretube.helpers.BackgroundHelper
+ import com.github.libretube.helpers.DownloadHelper
+@@ -262,6 +263,7 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+             // check if video has ended, next video is available and autoplay is enabled/the video is part of a played playlist.
+             if (playbackState == Player.STATE_ENDED) {
+                 playerBackgroundBinding.sbSkipBtn.isGone = true
++                askReview()
+ 
+                 // if the current tracks are empty, the player is transitioning at the moment
+                 val isTransitioning = playerController.currentTracks.isEmpty
+@@ -584,6 +586,24 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+         }
+     }
+ 
++    /**
++     * Only when the player is in sight: not in the background, in picture in picture or minimized.
++     * Autoplay goes on behind the sheet.
++     */
++    private fun askReview() {
++        if (!::streams.isInitialized || !isResumed || _binding == null) return
++        if (PictureInPictureCompat.isInPictureInPictureMode(requireActivity())) return
++        if (binding.playerMotionLayout.progress == 1f) return
++        val video = streams.toStreamItem(videoId)
++        val id = videoId
++        viewLifecycleOwner.lifecycleScope.launch {
++            val ask = withContext(Dispatchers.IO) { shouldAskReview(id) }
++            if (!ask || !isResumed || childFragmentManager.fragments.any { it is NotesSheet }) return@launch
++            updateMaxSheetHeight()
++            NotesSheet.of(video).show(childFragmentManager)
++        }
++    }
++
+     @SuppressLint("ClickableViewAccessibility")
+     private fun initializeTransitionLayout() {
+         baseActivity.setPlayerContainerProgress(0f)
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index 20dc756ff..d2634335e 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -59,4 +59,6 @@
+     <string name="fork_sync_last">Dernier envoi réussi : %1$s</string>
+     <string name="fork_sync_offline">Pas de réseau.</string>
+     <string name="fork_sync_now">Synchroniser</string>
++    <string name="fork_ask_review">Demander un avis à la fin</string>
++    <string name="fork_ask_review_summary">Ouvre « Mon avis » à la fin d\'une vidéo qui n\'en a pas</string>
+ </resources>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index 29b30c567..7b1aa4461 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -59,4 +59,6 @@
+     <string name="fork_sync_last">Last sync: %1$s</string>
+     <string name="fork_sync_offline">No network.</string>
+     <string name="fork_sync_now">Sync now</string>
++    <string name="fork_ask_review">Ask for a review at the end</string>
++    <string name="fork_ask_review_summary">Opens \'My review\' when a video without one ends</string>
+ </resources>
+diff --git a/app/src/main/res/xml/import_export_settings.xml b/app/src/main/res/xml/import_export_settings.xml
+index 19000a9a2..2d6d454fd 100644
+--- a/app/src/main/res/xml/import_export_settings.xml
++++ b/app/src/main/res/xml/import_export_settings.xml
+@@ -10,6 +10,13 @@
+             app:key="import_subscriptions"
+             app:title="@string/import_from_yt" />
+ 
++        <SwitchPreferenceCompat
++            android:icon="@drawable/ic_comment"
++            app:key="fork_ask_review"
++            app:persistent="false"
++            app:title="@string/fork_ask_review"
++            app:summary="@string/fork_ask_review_summary" />
++
+         <Preference
+             android:icon="@drawable/ic_upload"
+             app:key="export_subscriptions"
+-- 
+2.47.3
+

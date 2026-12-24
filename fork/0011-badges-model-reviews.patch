@@ -1,0 +1,842 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 24 Dec 2026 15:15:25 +0100
+Subject: [PATCH 11/11] feat: show transcripts and summaries, share the summary
+ model, add My reviews
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../java/com/github/libretube/fork/Backend.kt |  25 ++-
+ .../github/libretube/fork/BackendSettings.kt  | 102 ++++++++++-
+ .../libretube/fork/BackendSyncWorker.kt       |   1 +
+ .../java/com/github/libretube/fork/Badges.kt  |  57 ++++++
+ .../com/github/libretube/fork/NotesSheet.kt   |   2 +-
+ .../java/com/github/libretube/fork/Outbox.kt  |   3 +-
+ .../github/libretube/fork/ReviewsFragment.kt  | 167 ++++++++++++++++++
+ .../com/github/libretube/fork/SyncStatus.kt   |   7 +-
+ .../github/libretube/helpers/NavBarHelper.kt  |  10 +-
+ .../ui/adapters/WatchHistoryAdapter.kt        |   5 +-
+ app/src/main/res/drawable/ic_fork_reviews.xml |  10 ++
+ app/src/main/res/drawable/ic_fork_summary.xml |  10 ++
+ .../main/res/drawable/ic_fork_transcript.xml  |  10 ++
+ app/src/main/res/layout/fork_review_row.xml   |  51 ++++++
+ app/src/main/res/layout/fork_reviews.xml      |  40 +++++
+ app/src/main/res/menu/bottom_menu.xml         |   6 +
+ app/src/main/res/navigation/nav.xml           |   4 +
+ app/src/main/res/values-fr/fork_strings.xml   |   6 +
+ app/src/main/res/values/fork_strings.xml      |   6 +
+ .../main/res/xml/import_export_settings.xml   |  16 +-
+ 20 files changed, 513 insertions(+), 25 deletions(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/Badges.kt
+ create mode 100644 app/src/main/java/com/github/libretube/fork/ReviewsFragment.kt
+ create mode 100644 app/src/main/res/drawable/ic_fork_reviews.xml
+ create mode 100644 app/src/main/res/drawable/ic_fork_summary.xml
+ create mode 100644 app/src/main/res/drawable/ic_fork_transcript.xml
+ create mode 100644 app/src/main/res/layout/fork_review_row.xml
+ create mode 100644 app/src/main/res/layout/fork_reviews.xml
+
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index 5e273ec1d..fde75655b 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -20,6 +20,7 @@ import retrofit2.http.GET
+ import retrofit2.http.POST
+ import retrofit2.http.PUT
+ import retrofit2.http.Path
++import retrofit2.http.Query
+ import retrofit2.http.Url
+ import java.io.IOException
+ import java.util.concurrent.TimeUnit
+@@ -66,10 +67,12 @@ data class VideoSummary(
+ data class SummaryRequest(
+     val title: String?,
+     val channel: String?,
+-    val duration_s: Long?,
+-    val model: String
++    val duration_s: Long?
+ )
+ 
++@Serializable
++data class ServerSettings(val model: String)
++
+ @Serializable
+ data class RatingUpload(
+     val title: String?,
+@@ -101,6 +104,21 @@ interface BackendApi {
+     @GET("api/states")
+     suspend fun getStates(): List<RemoteState>
+ 
++    @GET("api/reviews")
++    suspend fun getReviews(@Query("q") query: String, @Query("page") page: Int): ReviewPage
++
++    @GET("api/badges")
++    suspend fun getBadges(): Badges
++
++    @GET("api/settings")
++    suspend fun getSettings(): ServerSettings
++
++    @PUT("api/settings")
++    suspend fun putSettings(@Body settings: ServerSettings)
++
++    @GET("api/models")
++    suspend fun getModels(): List<String>
++
+     @GET("api/videos/{id}")
+     suspend fun getVideo(@Path("id") videoId: String): VideoState
+ 
+@@ -129,8 +147,6 @@ class BackendNotConfigured : IOException()
+ object Backend : PreferenceDataStore() {
+     const val URL = "url"
+     const val TOKEN = "token"
+-    const val MODEL = "summary_model"
+-    const val DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+     const val LAST_BACKUP = "last_backup"
+     const val LAST_ERROR = "last_error"
+     const val LAST_SYNC = "last_sync"
+@@ -143,7 +159,6 @@ object Backend : PreferenceDataStore() {
+     private val baseUrl get() = parseUrl(prefs.getString(URL, "").orEmpty())
+     val isConfigured get() = baseUrl != null && !prefs.getString(TOKEN, "").isNullOrBlank()
+ 
+-    val summaryModel get() = prefs.getString(MODEL, "").orEmpty().ifBlank { DEFAULT_MODEL }
+ 
+     /**
+      * @throws BackendNotConfigured if there is no valid address or no token
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSettings.kt b/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+index 46a0d4e73..6a00c63a7 100644
+--- a/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
++++ b/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+@@ -1,7 +1,15 @@
+ package com.github.libretube.fork
+ 
++import android.content.Context
+ import android.content.SharedPreferences
++import android.text.InputType
+ import android.text.format.DateUtils
++import android.widget.ArrayAdapter
++import android.widget.Filter
++import android.widget.FrameLayout
++import com.google.android.material.dialog.MaterialAlertDialogBuilder
++import com.google.android.material.textfield.MaterialAutoCompleteTextView
++import kotlinx.coroutines.CancellationException
+ import androidx.core.content.edit
+ import androidx.lifecycle.DefaultLifecycleObserver
+ import androidx.lifecycle.LifecycleOwner
+@@ -22,7 +30,7 @@ import kotlinx.coroutines.withContext
+ fun PreferenceFragmentCompat.setupBackendSettings() {
+     val address = findPreference<EditTextPreference>("fork_backend_url") ?: return
+     val token = findPreference<EditTextPreference>("fork_backend_token") ?: return
+-    val model = findPreference<EditTextPreference>("fork_summary_model") ?: return
++    val model = findPreference<Preference>("fork_summary_model") ?: return
+     val backupNow = findPreference<Preference>("fork_backup_now") ?: return
+ 
+     var pendingCount = 0
+@@ -56,8 +64,7 @@ fun PreferenceFragmentCompat.setupBackendSettings() {
+         getString(if (it.text.isNullOrBlank()) R.string.fork_token_missing else R.string.fork_token_set)
+     }
+ 
+-    model.bindToBackend(Backend.MODEL, Backend.DEFAULT_MODEL)
+-    model.summaryProvider = Preference.SummaryProvider<EditTextPreference> { Backend.summaryModel }
++    setupSummaryModel(model)
+ 
+     findPreference<SwitchPreferenceCompat>("fork_ask_review")?.apply {
+         isChecked = Backend.prefs.getBoolean(Backend.ASK_REVIEW, true)
+@@ -105,9 +112,94 @@ fun PreferenceFragmentCompat.setupBackendSettings() {
+     }
+ }
+ 
+-fun EditTextPreference.bindToBackend(key: String, default: String = "") {
++/**
++ * The model is kept on the server, for the site and every phone.
++ */
++private fun PreferenceFragmentCompat.setupSummaryModel(preference: Preference) {
++    preference.isEnabled = false
++    var current = ""
++    val context = requireContext()
++
++    fun load() {
++        lifecycleScope.launch {
++            try {
++                current = withContext(Dispatchers.IO) { Backend.api.getSettings().model }
++                preference.summary = current
++                preference.isEnabled = true
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                preference.summary = withContext(Dispatchers.IO) { e.backendMessage(context) }
++            }
++        }
++    }
++    load()
++
++    preference.setOnPreferenceClickListener {
++        val field = MaterialAutoCompleteTextView(context).apply {
++            setText(current)
++            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
++            hint = getString(R.string.fork_model_search)
++            threshold = 1
++            setSelectAllOnFocus(true)
++        }
++        lifecycleScope.launch {
++            // without the list, the name can still be typed
++            val models = withContext(Dispatchers.IO) { runCatching { Backend.api.getModels() }.getOrDefault(emptyList()) }
++            field.setAdapter(ModelAdapter(context, models))
++        }
++        val margin = resources.getDimensionPixelSize(R.dimen.fork_dialog_margin)
++        MaterialAlertDialogBuilder(context)
++            .setTitle(R.string.fork_summary_model)
++            .setView(FrameLayout(context).apply {
++                setPadding(margin, 0, margin, 0)
++                addView(field)
++            })
++            .setNegativeButton(R.string.cancel, null)
++            .setPositiveButton(R.string.save) { _, _ ->
++                val chosen = field.text.toString().trim()
++                if (chosen.isEmpty()) return@setPositiveButton
++                lifecycleScope.launch {
++                    try {
++                        withContext(Dispatchers.IO) { Backend.api.putSettings(ServerSettings(chosen)) }
++                        load()
++                    } catch (e: CancellationException) {
++                        throw e
++                    } catch (e: Exception) {
++                        context.toastFromMainThread(withContext(Dispatchers.IO) { e.backendMessage(context) })
++                    }
++                }
++            }
++            .show()
++        true
++    }
++}
++
++/**
++ * Finds a model by any part of its name: the adapter of Android only looks at the beginning.
++ */
++private class ModelAdapter(context: Context, private val all: List<String>) :
++    ArrayAdapter<String>(context, android.R.layout.simple_dropdown_item_1line, all.toMutableList()) {
++    private val filter = object : Filter() {
++        override fun performFiltering(typed: CharSequence?) = FilterResults().apply {
++            val found = all.filter { it.contains(typed?.trim()?.toString().orEmpty(), ignoreCase = true) }
++            values = found
++            count = found.size
++        }
++
++        @Suppress("UNCHECKED_CAST")
++        override fun publishResults(typed: CharSequence?, results: FilterResults) {
++            clear()
++            addAll(results.values as? List<String> ?: all)
++        }
++    }
++
++    override fun getFilter() = filter
++}
++
++fun EditTextPreference.bindToBackend(key: String) {
+     preferenceDataStore = Backend
+-    text = Backend.getString(key, "").orEmpty().ifBlank { default }
++    text = Backend.getString(key, "")
+     this.key = key
+     isPersistent = true
+ }
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+index 6470df24a..d93231290 100644
+--- a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
++++ b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+@@ -100,6 +100,7 @@ class BackendSyncWorker(context: Context, parameters: WorkerParameters) :
+                 Outbox::flush,
+                 ::uploadSessions,
+                 SiteStates::sync,
++                ::syncBadges,
+                 if (withBackup) suspend { uploadBackup(); true } else null
+             )
+             var error: Exception? = null
+diff --git a/app/src/main/java/com/github/libretube/fork/Badges.kt b/app/src/main/java/com/github/libretube/fork/Badges.kt
+new file mode 100644
+index 000000000..b1a0de56a
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/Badges.kt
+@@ -0,0 +1,57 @@
++package com.github.libretube.fork
++
++import android.content.Context
++import android.text.style.ImageSpan
++import androidx.appcompat.content.res.AppCompatResources
++import androidx.core.content.edit
++import androidx.core.text.buildSpannedString
++import androidx.core.text.inSpans
++import com.github.libretube.R
++import com.github.libretube.extensions.dpToPx
++import kotlinx.serialization.Serializable
++import retrofit2.HttpException
++
++@Serializable
++data class Badges(val transcripts: List<String> = emptyList(), val summaries: List<String> = emptyList())
++
++private const val TRANSCRIPTS = "badge_transcripts"
++private const val SUMMARIES = "badge_summaries"
++
++/**
++ * Keep on the phone which videos have a transcript or a summary.
++ */
++suspend fun syncBadges(): Boolean {
++    val badges = try {
++        Backend.api.getBadges()
++    } catch (e: HttpException) {
++        if (e.code() != 404) throw e
++        return false
++    }
++    Backend.prefs.edit {
++        putStringSet(TRANSCRIPTS, badges.transcripts.toSet())
++        putStringSet(SUMMARIES, badges.summaries.toSet())
++    }
++    return true
++}
++
++/**
++ * An icon for the transcript and one for the summary of [videoId], then [text], whose end may be cut off.
++ */
++fun Context.withBadges(videoId: String, text: String): CharSequence {
++    if (!Backend.isConfigured) return text
++    val icons = listOf(
++        Triple(TRANSCRIPTS, R.drawable.ic_fork_transcript, R.string.fork_show_transcript_badge),
++        Triple(SUMMARIES, R.drawable.ic_fork_summary, R.string.fork_summary)
++    ).filter { videoId in Backend.prefs.getStringSet(it.first, null).orEmpty() }
++    val size = 16f.dpToPx()
++    return buildSpannedString {
++        for ((_, icon, label) in icons) {
++            val drawable = AppCompatResources.getDrawable(this@withBadges, icon)!!.mutate()
++            drawable.setBounds(0, 0, size, size)
++            // the label is what a screen reader says
++            inSpans(ImageSpan(drawable, ImageSpan.ALIGN_BOTTOM)) { append(getString(label)) }
++            append("  ")
++        }
++        append(text)
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+index 29fa6b78d..e98eff417 100644
+--- a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
++++ b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+@@ -325,7 +325,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+                     // the server finishes the summary even if the sheet is closed
+                     val summary = Backend.api.summarize(
+                         videoId,
+-                        SummaryRequest(video.title, video.uploaderName, video.duration, Backend.summaryModel)
++                        SummaryRequest(video.title, video.uploaderName, video.duration)
+                     )
+                     state = Outbox.saveSummary(videoId, summary)
+                 } finally {
+diff --git a/app/src/main/java/com/github/libretube/fork/Outbox.kt b/app/src/main/java/com/github/libretube/fork/Outbox.kt
+index 009dd1f1d..84949b4e0 100644
+--- a/app/src/main/java/com/github/libretube/fork/Outbox.kt
++++ b/app/src/main/java/com/github/libretube/fork/Outbox.kt
+@@ -54,7 +54,8 @@ interface OutboxDao {
+     @Query("SELECT COUNT(*) FROM pendingRequest")
+     fun countPending(): Flow<Int>
+ 
+-    @Query("SELECT EXISTS (SELECT 1 FROM pendingRequest WHERE videoId = :videoId)")
++    // a description still waiting says nothing about the rating and the comments
++    @Query("SELECT EXISTS (SELECT 1 FROM pendingRequest WHERE videoId = :videoId AND path NOT LIKE '%/description')")
+     suspend fun isPending(videoId: String): Boolean
+ 
+     // the body is compared because it may have changed during the upload
+diff --git a/app/src/main/java/com/github/libretube/fork/ReviewsFragment.kt b/app/src/main/java/com/github/libretube/fork/ReviewsFragment.kt
+new file mode 100644
+index 000000000..25eb38709
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/ReviewsFragment.kt
+@@ -0,0 +1,167 @@
++package com.github.libretube.fork
++
++import android.os.Bundle
++import android.text.format.DateUtils
++import android.view.LayoutInflater
++import android.view.View
++import android.view.ViewGroup
++import android.widget.TextView
++import androidx.core.content.edit
++import androidx.core.view.isVisible
++import androidx.core.widget.doAfterTextChanged
++import androidx.fragment.app.Fragment
++import androidx.lifecycle.lifecycleScope
++import androidx.recyclerview.widget.LinearLayoutManager
++import androidx.recyclerview.widget.RecyclerView
++import com.github.libretube.R
++import com.github.libretube.api.JsonHelper
++import com.github.libretube.databinding.ForkReviewRowBinding
++import com.github.libretube.databinding.ForkReviewsBinding
++import com.github.libretube.helpers.ImageHelper
++import com.github.libretube.helpers.NavigationHelper
++import com.github.libretube.parcelable.PlayerData
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import kotlinx.serialization.Serializable
++
++@Serializable
++data class ReviewComment(val id: String, val position_s: Long?, val text: String, val created_at: Long)
++
++@Serializable
++data class Review(
++    val video_id: String,
++    val title: String? = null,
++    val channel: String? = null,
++    val rating: Int? = null,
++    val comments: List<ReviewComment> = emptyList()
++)
++
++@Serializable
++data class ReviewPage(val videos: List<Review> = emptyList(), val more: Boolean = false)
++
++/**
++ * The rated and commented videos, searched by the server.
++ */
++class ReviewsFragment : Fragment(R.layout.fork_reviews) {
++    private var _binding: ForkReviewsBinding? = null
++    private val binding get() = _binding!!
++    private val adapter = ReviewAdapter()
++
++    private var query = ""
++    private var page = 1
++    private var hasMore = false
++    private var job: Job? = null
++
++    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
++        super.onViewCreated(view, savedInstanceState)
++        _binding = ForkReviewsBinding.bind(view)
++        binding.list.adapter = adapter
++        binding.list.addOnScrollListener(object : RecyclerView.OnScrollListener() {
++            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
++                val manager = recyclerView.layoutManager as LinearLayoutManager
++                if (hasMore && job?.isActive != true && manager.findLastVisibleItemPosition() >= adapter.itemCount - 5) {
++                    load(page + 1)
++                }
++            }
++        })
++        binding.search.doAfterTextChanged {
++            val text = it.toString().trim()
++            if (text == query) return@doAfterTextChanged
++            query = text
++            load(1, delayMillis = 400)
++        }
++        load(1)
++    }
++
++    private fun load(wanted: Int, delayMillis: Long = 0) {
++        job?.cancel()
++        val context = requireContext().applicationContext
++        job = viewLifecycleOwner.lifecycleScope.launch {
++            delay(delayMillis)
++            try {
++                val result = withContext(Dispatchers.IO) { Backend.api.getReviews(query, wanted) }
++                page = wanted
++                hasMore = result.more
++                if (wanted == 1) {
++                    if (query.isEmpty()) Backend.prefs.edit { putString(CACHE, JsonHelper.json.encodeToString(result)) }
++                    adapter.items.clear()
++                }
++                adapter.items += result.videos
++                showMessage(getString(R.string.fork_reviews_empty).takeIf { adapter.items.isEmpty() })
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                val error = withContext(Dispatchers.IO) { e.backendMessage(context) }
++                hasMore = false
++                // offline: the last list seen, without search
++                if (wanted == 1) {
++                    adapter.items.clear()
++                    if (query.isEmpty()) adapter.items += cached()
++                }
++                showMessage(if (adapter.items.isEmpty()) error else "$error ${getString(R.string.fork_reviews_cached)}")
++            }
++            @Suppress("NotifyDataSetChanged")
++            adapter.notifyDataSetChanged()
++        }
++    }
++
++    private fun cached() = Backend.prefs.getString(CACHE, null)
++        ?.let { runCatching { JsonHelper.json.decodeFromString<ReviewPage>(it) }.getOrNull() }
++        ?.videos.orEmpty()
++
++    private fun showMessage(text: String?) {
++        binding.message.text = text
++        binding.message.isVisible = text != null
++    }
++
++    override fun onDestroyView() {
++        super.onDestroyView()
++        _binding = null
++    }
++
++    private companion object {
++        const val CACHE = "reviews_cache"
++    }
++}
++
++private class ReviewHolder(val binding: ForkReviewRowBinding) : RecyclerView.ViewHolder(binding.root)
++
++private class ReviewAdapter : RecyclerView.Adapter<ReviewHolder>() {
++    val items = mutableListOf<Review>()
++
++    override fun getItemCount() = items.size
++
++    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) =
++        ReviewHolder(ForkReviewRowBinding.inflate(LayoutInflater.from(parent.context), parent, false))
++
++    override fun onBindViewHolder(holder: ReviewHolder, position: Int) {
++        val review = items[position]
++        val context = holder.itemView.context
++        fun open(timestamp: Long = 0) =
++            NavigationHelper.navigateVideo(context, PlayerData(review.video_id, timestamp = timestamp))
++
++        holder.binding.apply {
++            ImageHelper.loadImage("https://i.ytimg.com/vi/${review.video_id}/mqdefault.jpg", thumbnail)
++            title.text = review.title ?: review.video_id
++            val rating = review.rating?.let { listOf("😡", "😕", "😐", "🙂", "🤩").getOrNull(it - 1) }
++            details.text = listOfNotNull(rating, review.channel).joinToString(" · ")
++            header.setOnClickListener { open() }
++
++            comments.removeAllViews()
++            for (comment in review.comments) {
++                val view = TextView(context)
++                view.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
++                val moment = comment.position_s?.let { DateUtils.formatElapsedTime(it) + "  " }.orEmpty()
++                view.text = moment + comment.text
++                view.minHeight = (48 * context.resources.displayMetrics.density).toInt()
++                view.gravity = android.view.Gravity.CENTER_VERTICAL
++                view.setOnClickListener { open(comment.position_s ?: 0) }
++                comments.addView(view)
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/SyncStatus.kt b/app/src/main/java/com/github/libretube/fork/SyncStatus.kt
+index 06ecd5fb9..aaaddb0b2 100644
+--- a/app/src/main/java/com/github/libretube/fork/SyncStatus.kt
++++ b/app/src/main/java/com/github/libretube/fork/SyncStatus.kt
+@@ -15,6 +15,7 @@ import androidx.work.WorkInfo
+ import androidx.work.WorkManager
+ import com.github.libretube.R
+ import com.google.android.material.dialog.MaterialAlertDialogBuilder
++import kotlinx.coroutines.Job
+ import kotlinx.coroutines.channels.awaitClose
+ import kotlinx.coroutines.flow.Flow
+ import kotlinx.coroutines.flow.callbackFlow
+@@ -108,12 +109,16 @@ private fun FragmentActivity.showSyncDetails(status: SyncStatus) {
+         .show()
+ }
+ 
++private var statusJob: Job? = null
++
+ /**
+  * Show in [menu] whether the server has everything. Nothing without a server.
+  */
+ fun FragmentActivity.showSyncStatus(menu: Menu) {
+     val item: MenuItem = menu.findItem(R.id.action_fork_sync) ?: return
+-    lifecycleScope.launch {
++    // the menu can be created again: only one of them is watched
++    statusJob?.cancel()
++    statusJob = lifecycleScope.launch {
+         repeatOnLifecycle(Lifecycle.State.STARTED) {
+             syncStatus().collect { status ->
+                 item.isVisible = Backend.isConfigured
+diff --git a/app/src/main/java/com/github/libretube/helpers/NavBarHelper.kt b/app/src/main/java/com/github/libretube/helpers/NavBarHelper.kt
+index 5dbedd3d4..f83f6bb78 100644
+--- a/app/src/main/java/com/github/libretube/helpers/NavBarHelper.kt
++++ b/app/src/main/java/com/github/libretube/helpers/NavBarHelper.kt
+@@ -39,8 +39,14 @@ object NavBarHelper {
+         val p = PopupMenu(context, null)
+         MenuInflater(context).inflate(R.menu.bottom_menu, p.menu)
+ 
+-        if (prefItems.size == p.menu.size) {
+-            return prefItems.map {
++        // an order chosen before a tab was added keeps its place, the new tab goes last
++        val items = if (prefItems.size in 2 until p.menu.size) {
++            prefItems + (prefItems.size until p.menu.size).map { it.toString() }
++        } else {
++            prefItems
++        }
++        if (items.size == p.menu.size) {
++            return items.map {
+                 val menuItemId = p.menu[it.replace("-", "").toInt()].itemId
+                 val isVisible = !it.contains("-")
+                 menuItemId to isVisible
+diff --git a/app/src/main/java/com/github/libretube/ui/adapters/WatchHistoryAdapter.kt b/app/src/main/java/com/github/libretube/ui/adapters/WatchHistoryAdapter.kt
+index a64039439..4776c50d4 100644
+--- a/app/src/main/java/com/github/libretube/ui/adapters/WatchHistoryAdapter.kt
++++ b/app/src/main/java/com/github/libretube/ui/adapters/WatchHistoryAdapter.kt
+@@ -11,6 +11,7 @@ import com.github.libretube.databinding.VideoRowBinding
+ import com.github.libretube.db.DatabaseHolder
+ import com.github.libretube.db.obj.WatchHistoryItem
+ import com.github.libretube.fork.loadWatchInfo
++import com.github.libretube.fork.withBadges
+ import com.github.libretube.helpers.ImageHelper
+ import com.github.libretube.helpers.NavigationHelper
+ import com.github.libretube.parcelable.PlayerData
+@@ -96,8 +97,8 @@ class WatchHistoryAdapter :
+                     val boundPosition = holder.bindingAdapterPosition
+                     if (currentList.getOrNull(boundPosition)?.videoId != video.videoId) return@withContext
+ 
+-                    videoInfo.text =
+-                        listOfNotNull(watchInfo.format(root.context), uploadDate).joinToString(" · ")
++                    val info = listOfNotNull(watchInfo.format(root.context), uploadDate).joinToString(" · ")
++                    videoInfo.text = root.context.withBadges(video.videoId, info)
+                     downloadBadge.isVisible = isDownloaded
+                 }
+             }
+diff --git a/app/src/main/res/drawable/ic_fork_reviews.xml b/app/src/main/res/drawable/ic_fork_reviews.xml
+new file mode 100644
+index 000000000..a40d63f0c
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_fork_reviews.xml
+@@ -0,0 +1,10 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:tint="?attr/colorControlNormal"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M20,2H4c-1.1,0 -1.99,0.9 -1.99,2L2,22l4,-4h14c1.1,0 2,-0.9 2,-2V4c0,-1.1 -0.9,-2 -2,-2zM13.57,9.57L12,13l-1.57,-3.43L7,8l3.43,-1.57L12,3l1.57,3.43L17,8l-3.43,1.57z" />
++</vector>
+diff --git a/app/src/main/res/drawable/ic_fork_summary.xml b/app/src/main/res/drawable/ic_fork_summary.xml
+new file mode 100644
+index 000000000..d124deff7
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_fork_summary.xml
+@@ -0,0 +1,10 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:tint="?attr/colorControlNormal"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M14,2H6c-1.1,0 -1.99,0.9 -1.99,2L4,20c0,1.1 0.89,2 1.99,2H18c1.1,0 2,-0.9 2,-2V8l-6,-6zM16,18H8v-2h8v2zM16,14H8v-2h8v2zM13,9V3.5L18.5,9H13z" />
++</vector>
+diff --git a/app/src/main/res/drawable/ic_fork_transcript.xml b/app/src/main/res/drawable/ic_fork_transcript.xml
+new file mode 100644
+index 000000000..a4391a729
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_fork_transcript.xml
+@@ -0,0 +1,10 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:tint="?attr/colorControlNormal"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M19,4H5c-1.11,0 -2,0.9 -2,2v12c0,1.1 0.89,2 2,2h14c1.1,0 2,-0.9 2,-2V6c0,-1.1 -0.9,-2 -2,-2zM11,11H9.5v-0.5h-2v3h2V13H11v1c0,0.55 -0.45,1 -1,1H7c-0.55,0 -1,-0.45 -1,-1v-4c0,-0.55 0.45,-1 1,-1h3c0.55,0 1,0.45 1,1v1zM18,11h-1.5v-0.5h-2v3h2V13H18v1c0,0.55 -0.45,1 -1,1h-3c-0.55,0 -1,-0.45 -1,-1v-4c0,-0.55 0.45,-1 1,-1h3c0.55,0 1,0.45 1,1v1z" />
++</vector>
+diff --git a/app/src/main/res/layout/fork_review_row.xml b/app/src/main/res/layout/fork_review_row.xml
+new file mode 100644
+index 000000000..c545a8b73
+--- /dev/null
++++ b/app/src/main/res/layout/fork_review_row.xml
+@@ -0,0 +1,51 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="match_parent"
++    android:layout_height="wrap_content"
++    android:orientation="vertical"
++    android:paddingHorizontal="16dp"
++    android:paddingVertical="8dp">
++
++    <LinearLayout
++        android:id="@+id/header"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:background="?attr/selectableItemBackground"
++        android:orientation="horizontal">
++
++        <ImageView
++            android:id="@+id/thumbnail"
++            android:layout_width="128dp"
++            android:layout_height="72dp"
++            android:importantForAccessibility="no"
++            android:scaleType="centerCrop" />
++
++        <LinearLayout
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_marginStart="12dp"
++            android:layout_weight="1"
++            android:orientation="vertical">
++
++            <TextView
++                android:id="@+id/title"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:ellipsize="end"
++                android:maxLines="2"
++                android:textAppearance="?attr/textAppearanceTitleSmall" />
++
++            <TextView
++                android:id="@+id/details"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:textAppearance="?attr/textAppearanceBodySmall" />
++        </LinearLayout>
++    </LinearLayout>
++
++    <LinearLayout
++        android:id="@+id/comments"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:orientation="vertical" />
++</LinearLayout>
+diff --git a/app/src/main/res/layout/fork_reviews.xml b/app/src/main/res/layout/fork_reviews.xml
+new file mode 100644
+index 000000000..fdb294028
+--- /dev/null
++++ b/app/src/main/res/layout/fork_reviews.xml
+@@ -0,0 +1,40 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:app="http://schemas.android.com/apk/res-auto"
++    android:layout_width="match_parent"
++    android:layout_height="match_parent"
++    android:orientation="vertical">
++
++    <com.google.android.material.textfield.TextInputLayout
++        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:layout_margin="12dp"
++        app:endIconMode="clear_text">
++
++        <com.google.android.material.textfield.TextInputEditText
++            android:id="@+id/search"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:hint="@string/fork_reviews_search"
++            android:imeOptions="actionSearch"
++            android:inputType="text" />
++    </com.google.android.material.textfield.TextInputLayout>
++
++    <TextView
++        android:id="@+id/message"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:paddingHorizontal="16dp"
++        android:paddingBottom="8dp"
++        android:textAppearance="?attr/textAppearanceBodyMedium"
++        android:visibility="gone" />
++
++    <androidx.recyclerview.widget.RecyclerView
++        android:id="@+id/list"
++        android:layout_width="match_parent"
++        android:layout_height="match_parent"
++        android:clipToPadding="false"
++        android:paddingBottom="80dp"
++        app:layoutManager="androidx.recyclerview.widget.LinearLayoutManager" />
++</LinearLayout>
+diff --git a/app/src/main/res/menu/bottom_menu.xml b/app/src/main/res/menu/bottom_menu.xml
+index 735617ee4..00d2da738 100644
+--- a/app/src/main/res/menu/bottom_menu.xml
++++ b/app/src/main/res/menu/bottom_menu.xml
+@@ -28,4 +28,10 @@
+         android:title="@string/downloads"
+         android:visible="false" />
+ 
++
++    <item
++        android:id="@+id/reviewsFragment"
++        android:icon="@drawable/ic_fork_reviews"
++        android:title="@string/fork_reviews" />
++
+ </menu>
+\ No newline at end of file
+diff --git a/app/src/main/res/navigation/nav.xml b/app/src/main/res/navigation/nav.xml
+index bacf02bb3..f0ed20916 100644
+--- a/app/src/main/res/navigation/nav.xml
++++ b/app/src/main/res/navigation/nav.xml
+@@ -135,6 +135,10 @@
+         android:name="com.github.libretube.ui.fragments.WatchHistoryFragment"
+         android:label="@string/watch_history"
+         tools:layout="@layout/fragment_watch_history" />
++    <fragment
++        android:id="@+id/reviewsFragment"
++        android:name="com.github.libretube.fork.ReviewsFragment"
++        android:label="@string/fork_reviews" />
+     <fragment
+         android:id="@+id/downloadsFragment"
+         android:name="com.github.libretube.ui.fragments.DownloadsFragment"
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index d2634335e..46d347681 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -61,4 +61,10 @@
+     <string name="fork_sync_now">Synchroniser</string>
+     <string name="fork_ask_review">Demander un avis à la fin</string>
+     <string name="fork_ask_review_summary">Ouvre « Mon avis » à la fin d\'une vidéo qui n\'en a pas</string>
++    <string name="fork_show_transcript_badge">Transcript</string>
++    <string name="fork_model_search">Tape pour chercher</string>
++    <string name="fork_reviews">Mes avis</string>
++    <string name="fork_reviews_search">Mot ou #tag</string>
++    <string name="fork_reviews_empty">Aucune vidéo notée ou commentée.</string>
++    <string name="fork_reviews_cached">Dernière liste vue.</string>
+ </resources>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index 7b1aa4461..e878b8582 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -61,4 +61,10 @@
+     <string name="fork_sync_now">Sync now</string>
+     <string name="fork_ask_review">Ask for a review at the end</string>
+     <string name="fork_ask_review_summary">Opens \'My review\' when a video without one ends</string>
++    <string name="fork_show_transcript_badge">Transcript</string>
++    <string name="fork_model_search">Type to search</string>
++    <string name="fork_reviews">My reviews</string>
++    <string name="fork_reviews_search">Word or #tag</string>
++    <string name="fork_reviews_empty">No rated or commented video.</string>
++    <string name="fork_reviews_cached">Last list seen.</string>
+ </resources>
+diff --git a/app/src/main/res/xml/import_export_settings.xml b/app/src/main/res/xml/import_export_settings.xml
+index 2d6d454fd..d24ddf208 100644
+--- a/app/src/main/res/xml/import_export_settings.xml
++++ b/app/src/main/res/xml/import_export_settings.xml
+@@ -10,13 +10,6 @@
+             app:key="import_subscriptions"
+             app:title="@string/import_from_yt" />
+ 
+-        <SwitchPreferenceCompat
+-            android:icon="@drawable/ic_comment"
+-            app:key="fork_ask_review"
+-            app:persistent="false"
+-            app:title="@string/fork_ask_review"
+-            app:summary="@string/fork_ask_review_summary" />
+-
+         <Preference
+             android:icon="@drawable/ic_upload"
+             app:key="export_subscriptions"
+@@ -75,12 +68,19 @@
+             app:persistent="false"
+             app:title="@string/fork_backend_token" />
+ 
+-        <EditTextPreference
++        <Preference
+             android:icon="@drawable/ic_text"
+             app:key="fork_summary_model"
+             app:persistent="false"
+             app:title="@string/fork_summary_model" />
+ 
++        <SwitchPreferenceCompat
++            android:icon="@drawable/ic_comment"
++            app:key="fork_ask_review"
++            app:persistent="false"
++            app:title="@string/fork_ask_review"
++            app:summary="@string/fork_ask_review_summary" />
++
+         <Preference
+             android:icon="@drawable/ic_upload"
+             app:key="fork_backup_now"
+-- 
+2.47.3
+

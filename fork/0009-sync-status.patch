@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 24 Dec 2026 15:13:07 +0100
+Subject: [PATCH 09/11] feat(sync): show the sync state in the toolbar
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../libretube/fork/BackendSyncWorker.kt       |   2 +-
+ .../com/github/libretube/fork/SiteState.kt    |   2 +-
+ .../com/github/libretube/fork/SyncStatus.kt   | 129 ++++++++++++++++++
+ .../libretube/ui/activities/MainActivity.kt   |   2 +
+ app/src/main/res/drawable/ic_fork_pending.xml |  10 ++
+ .../main/res/drawable/ic_fork_sync_error.xml  |  10 ++
+ app/src/main/res/drawable/ic_fork_synced.xml  |  10 ++
+ app/src/main/res/drawable/ic_fork_syncing.xml |  10 ++
+ app/src/main/res/menu/action_bar.xml          |   7 +
+ app/src/main/res/values-fr/fork_strings.xml   |   8 ++
+ app/src/main/res/values/fork_strings.xml      |   8 ++
+ 11 files changed, 196 insertions(+), 2 deletions(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/SyncStatus.kt
+ create mode 100644 app/src/main/res/drawable/ic_fork_pending.xml
+ create mode 100644 app/src/main/res/drawable/ic_fork_sync_error.xml
+ create mode 100644 app/src/main/res/drawable/ic_fork_synced.xml
+ create mode 100644 app/src/main/res/drawable/ic_fork_syncing.xml
+
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+index 255c3bbb5..6470df24a 100644
+--- a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
++++ b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+@@ -55,7 +55,7 @@ class BackendSyncWorker(context: Context, parameters: WorkerParameters) :
+     companion object {
+         private const val KEY_BACKUP = "backup"
+         private const val DAILY_WORK = "fork_daily_backup"
+-        private const val SESSIONS_WORK = "fork_sessions"
++        const val SESSIONS_WORK = "fork_sessions"
+         private const val BATCH_SIZE = 100
+ 
+         private val network = Constraints.Builder()
+diff --git a/app/src/main/java/com/github/libretube/fork/SiteState.kt b/app/src/main/java/com/github/libretube/fork/SiteState.kt
+index 4d2c4be11..c5d07119d 100644
+--- a/app/src/main/java/com/github/libretube/fork/SiteState.kt
++++ b/app/src/main/java/com/github/libretube/fork/SiteState.kt
+@@ -104,7 +104,7 @@ object SiteStates {
+             if (choice.changed_at <= (local[choice.video_id]?.changedAt ?: 0)) continue
+             apply(choice)
+         }
+-        return pending.isNotEmpty()
++        return true
+     }
+ 
+     private suspend fun apply(choice: RemoteState) {
+diff --git a/app/src/main/java/com/github/libretube/fork/SyncStatus.kt b/app/src/main/java/com/github/libretube/fork/SyncStatus.kt
+new file mode 100644
+index 000000000..06ecd5fb9
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/SyncStatus.kt
+@@ -0,0 +1,129 @@
++package com.github.libretube.fork
++
++import android.content.SharedPreferences
++import android.net.ConnectivityManager
++import android.net.Network
++import android.text.format.DateUtils
++import android.view.Menu
++import android.view.MenuItem
++import androidx.core.content.getSystemService
++import androidx.fragment.app.FragmentActivity
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.lifecycleScope
++import androidx.lifecycle.repeatOnLifecycle
++import androidx.work.WorkInfo
++import androidx.work.WorkManager
++import com.github.libretube.R
++import com.google.android.material.dialog.MaterialAlertDialogBuilder
++import kotlinx.coroutines.channels.awaitClose
++import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.flow.callbackFlow
++import kotlinx.coroutines.flow.combine
++import kotlinx.coroutines.flow.distinctUntilChanged
++import kotlinx.coroutines.flow.map
++import kotlinx.coroutines.launch
++
++data class SyncStatus(
++    val pending: Int,
++    val running: Boolean,
++    val online: Boolean,
++    val error: String?,
++    val lastSync: Long
++) {
++    enum class Kind(val icon: Int, val label: Int) {
++        SYNCED(R.drawable.ic_fork_synced, R.string.fork_sync_ok),
++        SYNCING(R.drawable.ic_fork_syncing, R.string.fork_sync_running),
++        PENDING(R.drawable.ic_fork_pending, R.string.fork_sync_pending),
++        ERROR(R.drawable.ic_fork_sync_error, R.string.fork_sync_error)
++    }
++
++    val kind
++        get() = when {
++            !online -> Kind.PENDING
++            running -> Kind.SYNCING
++            error != null -> Kind.ERROR
++            pending > 0 -> Kind.PENDING
++            else -> Kind.SYNCED
++        }
++}
++
++private fun preferenceChanges(): Flow<Unit> = callbackFlow {
++    val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> trySend(Unit) }
++    Backend.prefs.registerOnSharedPreferenceChangeListener(listener)
++    trySend(Unit)
++    awaitClose { Backend.prefs.unregisterOnSharedPreferenceChangeListener(listener) }
++}
++
++private fun FragmentActivity.onlineChanges(): Flow<Boolean> = callbackFlow {
++    val manager = getSystemService<ConnectivityManager>()!!
++    trySend(manager.activeNetwork != null)
++    val callback = object : ConnectivityManager.NetworkCallback() {
++        override fun onAvailable(network: Network) {
++            trySend(true)
++        }
++
++        override fun onLost(network: Network) {
++            trySend(false)
++        }
++    }
++    manager.registerDefaultNetworkCallback(callback)
++    awaitClose { manager.unregisterNetworkCallback(callback) }
++}
++
++private fun FragmentActivity.syncStatus(): Flow<SyncStatus> {
++    val database = ForkDatabase.instance
++    val pending = combine(
++        database.watchSessionDao().countUnsynced(),
++        database.outboxDao().countPending(),
++        database.manualStateDao().countUnsynced()
++    ) { sessions, reviews, states -> sessions + reviews + states }
++    val running = WorkManager.getInstance(this)
++        .getWorkInfosForUniqueWorkFlow(BackendSyncWorker.SESSIONS_WORK)
++        .map { works -> works.any { it.state == WorkInfo.State.RUNNING } }
++    return combine(pending, running, onlineChanges(), preferenceChanges()) { count, isRunning, online, _ ->
++        SyncStatus(
++            count,
++            isRunning,
++            online,
++            Backend.prefs.getString(Backend.LAST_ERROR, null),
++            Backend.prefs.getLong(Backend.LAST_SYNC, 0)
++        )
++    }.distinctUntilChanged()
++}
++
++private fun FragmentActivity.showSyncDetails(status: SyncStatus) {
++    val lines = listOfNotNull(
++        if (status.lastSync == 0L) getString(R.string.fork_sync_never)
++        else getString(R.string.fork_sync_last, DateUtils.getRelativeTimeSpanString(status.lastSync)),
++        resources.getQuantityString(R.plurals.fork_pending, status.pending, status.pending)
++            .takeIf { status.pending > 0 },
++        getString(R.string.fork_sync_offline).takeIf { !status.online },
++        status.error?.let { getString(R.string.fork_last_error, it) }
++    )
++    MaterialAlertDialogBuilder(this)
++        .setTitle(status.kind.label)
++        .setMessage(lines.joinToString("\n"))
++        .setNegativeButton(R.string.cancel, null)
++        .setPositiveButton(R.string.fork_sync_now) { _, _ -> BackendSyncWorker.schedule() }
++        .show()
++}
++
++/**
++ * Show in [menu] whether the server has everything. Nothing without a server.
++ */
++fun FragmentActivity.showSyncStatus(menu: Menu) {
++    val item: MenuItem = menu.findItem(R.id.action_fork_sync) ?: return
++    lifecycleScope.launch {
++        repeatOnLifecycle(Lifecycle.State.STARTED) {
++            syncStatus().collect { status ->
++                item.isVisible = Backend.isConfigured
++                item.setIcon(status.kind.icon)
++                item.setTitle(status.kind.label)
++                item.setOnMenuItemClickListener {
++                    showSyncDetails(status)
++                    true
++                }
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/ui/activities/MainActivity.kt b/app/src/main/java/com/github/libretube/ui/activities/MainActivity.kt
+index 2b7dbe26f..4d4388290 100644
+--- a/app/src/main/java/com/github/libretube/ui/activities/MainActivity.kt
++++ b/app/src/main/java/com/github/libretube/ui/activities/MainActivity.kt
+@@ -41,6 +41,7 @@ import com.github.libretube.enums.SearchType
+ import com.github.libretube.enums.TopLevelDestination
+ import com.github.libretube.extensions.anyChildFocused
+ import com.github.libretube.fork.BackendSyncWorker
++import com.github.libretube.fork.showSyncStatus
+ import com.github.libretube.helpers.ImportHelper
+ import com.github.libretube.helpers.IntentHelper
+ import com.github.libretube.helpers.NavBarHelper
+@@ -326,6 +327,7 @@ class MainActivity : AbstractPlayerHostActivity() {
+     override fun onCreateOptionsMenu(menu: Menu): Boolean {
+         // Inflate the menu; this adds items to the action bar if it is present.
+         menuInflater.inflate(R.menu.action_bar, menu)
++        showSyncStatus(menu)
+ 
+         // stuff for the search in the topBar
+         val searchItem = menu.findItem(R.id.action_search)
+diff --git a/app/src/main/res/drawable/ic_fork_pending.xml b/app/src/main/res/drawable/ic_fork_pending.xml
+new file mode 100644
+index 000000000..5207b48a9
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_fork_pending.xml
+@@ -0,0 +1,10 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:tint="?attr/colorControlNormal"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M19.35,10.04C18.67,6.59 15.64,4 12,4c-1.48,0 -2.85,0.43 -4.01,1.17l1.46,1.46C10.21,6.23 11.08,6 12,6c3.04,0 5.5,2.46 5.5,5.5v0.5H19c1.66,0 3,1.34 3,3 0,1.13 -0.64,2.11 -1.56,2.62l1.45,1.45C23.16,18.16 24,16.68 24,15c0,-2.64 -2.05,-4.78 -4.65,-4.96zM3,5.27l2.75,2.74C2.56,8.15 0,10.77 0,14c0,3.31 2.69,6 6,6h11.73l2,2L21,20.73 4.27,4 3,5.27zM7.73,10l8,8H6c-2.21,0 -4,-1.79 -4,-4s1.79,-4 4,-4h1.73z" />
++</vector>
+diff --git a/app/src/main/res/drawable/ic_fork_sync_error.xml b/app/src/main/res/drawable/ic_fork_sync_error.xml
+new file mode 100644
+index 000000000..20092b999
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_fork_sync_error.xml
+@@ -0,0 +1,10 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:tint="?attr/colorControlNormal"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2zM13,17h-2v-2h2v2zM13,13h-2V7h2v6z" />
++</vector>
+diff --git a/app/src/main/res/drawable/ic_fork_synced.xml b/app/src/main/res/drawable/ic_fork_synced.xml
+new file mode 100644
+index 000000000..c82be3b31
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_fork_synced.xml
+@@ -0,0 +1,10 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:tint="?attr/colorControlNormal"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M19.35,10.04C18.67,6.59 15.64,4 12,4 9.11,4 6.6,5.64 5.35,8.04 2.34,8.36 0,10.91 0,14c0,3.31 2.69,6 6,6h13c2.76,0 5,-2.24 5,-5 0,-2.64 -2.05,-4.78 -4.65,-4.96zM10,17l-3.5,-3.5 1.41,-1.41L10,14.17 15.18,9l1.41,1.41L10,17z" />
++</vector>
+diff --git a/app/src/main/res/drawable/ic_fork_syncing.xml b/app/src/main/res/drawable/ic_fork_syncing.xml
+new file mode 100644
+index 000000000..384e3cbfc
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_fork_syncing.xml
+@@ -0,0 +1,10 @@
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:tint="?attr/colorControlNormal"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:fillColor="@android:color/white"
++        android:pathData="M12,4V1L8,5l4,4V6c3.31,0 6,2.69 6,6 0,1.01 -0.25,1.97 -0.7,2.8l1.46,1.46C19.54,15.03 20,13.57 20,12c0,-4.42 -3.58,-8 -8,-8zM12,18c-3.31,0 -6,-2.69 -6,-6 0,-1.01 0.25,-1.97 0.7,-2.8L5.24,7.74C4.46,8.97 4,10.43 4,12c0,4.42 3.58,8 8,8v3l4,-4 -4,-4v3z" />
++</vector>
+diff --git a/app/src/main/res/menu/action_bar.xml b/app/src/main/res/menu/action_bar.xml
+index 00b2362e2..3514718bf 100644
+--- a/app/src/main/res/menu/action_bar.xml
++++ b/app/src/main/res/menu/action_bar.xml
+@@ -10,6 +10,13 @@
+         app:actionViewClass="androidx.appcompat.widget.SearchView"
+         app:showAsAction="ifRoom|collapseActionView" />
+ 
++    <item
++        android:id="@+id/action_fork_sync"
++        android:icon="@drawable/ic_fork_synced"
++        android:title="@string/fork_sync_ok"
++        android:visible="false"
++        app:showAsAction="always" />
++
+     <item
+         android:id="@+id/action_settings"
+         android:title="@string/settings"
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index 4ea82b789..20dc756ff 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -51,4 +51,12 @@
+         <item quantity="one">%d modification en attente d\'envoi</item>
+         <item quantity="other">%d modifications en attente d\'envoi</item>
+     </plurals>
++    <string name="fork_sync_ok">À jour</string>
++    <string name="fork_sync_running">Envoi en cours</string>
++    <string name="fork_sync_pending">En attente d\'envoi</string>
++    <string name="fork_sync_error">Synchronisation en échec</string>
++    <string name="fork_sync_never">Aucune synchronisation réussie.</string>
++    <string name="fork_sync_last">Dernier envoi réussi : %1$s</string>
++    <string name="fork_sync_offline">Pas de réseau.</string>
++    <string name="fork_sync_now">Synchroniser</string>
+ </resources>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index 2d03c79c1..29b30c567 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -51,4 +51,12 @@
+         <item quantity="one">%d change waiting to be sent</item>
+         <item quantity="other">%d changes waiting to be sent</item>
+     </plurals>
++    <string name="fork_sync_ok">Up to date</string>
++    <string name="fork_sync_running">Syncing</string>
++    <string name="fork_sync_pending">Waiting to be sent</string>
++    <string name="fork_sync_error">Sync failed</string>
++    <string name="fork_sync_never">Never synced yet.</string>
++    <string name="fork_sync_last">Last sync: %1$s</string>
++    <string name="fork_sync_offline">No network.</string>
++    <string name="fork_sync_now">Sync now</string>
+ </resources>
+-- 
+2.47.3
+

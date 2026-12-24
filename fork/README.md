@@ -11,6 +11,10 @@ Ce fork suit [LibreTube](https://github.com/libre-tube/LibreTube) : la dernière
 | `0005` | « Mon avis » : note et commentaires, avec ou sans moment de la vidéo | oui |
 | `0006` | Transcript et résumé | oui |
 | `0007` | Avis et commentaires gardés hors ligne | oui |
+| `0008` | Envoi des lectures pendant la lecture, « vue » et « masquée » choisies sur le site | oui, 1.2 |
+| `0009` | Icône d'état de synchronisation en haut à droite | oui |
+| `0010` | Transcript et description à la lecture, avis proposé à la fin | oui, 1.2 |
+| `0011` | Icônes transcript et résumé dans l'historique, modèle de résumé du serveur, onglet « Mes avis » | oui, 1.2 |
 
 Le serveur est un projet à part, `thomasdelorge/libretube-server`. Son README contient la table de compatibilité avec les versions de l'app.
 

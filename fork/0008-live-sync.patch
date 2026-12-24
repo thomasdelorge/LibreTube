@@ -1,0 +1,404 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 24 Dec 2026 15:11:47 +0100
+Subject: [PATCH 08/11] feat(sync): send playback while it runs and follow the
+ site
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../java/com/github/libretube/fork/Backend.kt |   7 +
+ .../libretube/fork/BackendSyncWorker.kt       |   2 +
+ .../com/github/libretube/fork/SiteState.kt    | 122 ++++++++++++++++++
+ .../com/github/libretube/fork/WatchSession.kt |  21 ++-
+ .../com/github/libretube/fork/WatchState.kt   |  18 ++-
+ .../services/AbstractPlayerService.kt         |   7 +-
+ .../ui/fragments/SubscriptionsFragment.kt     |   3 +
+ .../ui/sheets/VideoOptionsBottomSheet.kt      |   4 +
+ .../github/libretube/fork/WatchSessionTest.kt |  10 ++
+ 9 files changed, 185 insertions(+), 9 deletions(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/SiteState.kt
+
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index 58f38a35c..fa29e3add 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -95,6 +95,12 @@ interface BackendApi {
+     @POST("api/views")
+     suspend fun uploadViews(@Body views: List<ViewUpload>)
+ 
++    @PUT("api/videos/{id}/state")
++    suspend fun putState(@Path("id") videoId: String, @Body state: StateUpload)
++
++    @GET("api/states")
++    suspend fun getStates(): List<RemoteState>
++
+     @GET("api/videos/{id}")
+     suspend fun getVideo(@Path("id") videoId: String): VideoState
+ 
+@@ -124,6 +130,7 @@ object Backend : PreferenceDataStore() {
+     const val DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+     const val LAST_BACKUP = "last_backup"
+     const val LAST_ERROR = "last_error"
++    const val LAST_SYNC = "last_sync"
+ 
+     val prefs by lazy {
+         LibreTubeApp.instance.getSharedPreferences("fork_backend", Context.MODE_PRIVATE)
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+index ef2e2aa3c..255c3bbb5 100644
+--- a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
++++ b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+@@ -99,6 +99,7 @@ class BackendSyncWorker(context: Context, parameters: WorkerParameters) :
+             val steps = listOfNotNull(
+                 Outbox::flush,
+                 ::uploadSessions,
++                SiteStates::sync,
+                 if (withBackup) suspend { uploadBackup(); true } else null
+             )
+             var error: Exception? = null
+@@ -113,6 +114,7 @@ class BackendSyncWorker(context: Context, parameters: WorkerParameters) :
+                 }
+             }
+             error?.let { throw it }
++            Backend.prefs.edit { putLong(Backend.LAST_SYNC, System.currentTimeMillis()) }
+             return isSent
+         }
+ 
+diff --git a/app/src/main/java/com/github/libretube/fork/SiteState.kt b/app/src/main/java/com/github/libretube/fork/SiteState.kt
+new file mode 100644
+index 000000000..4d2c4be11
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/SiteState.kt
+@@ -0,0 +1,122 @@
++package com.github.libretube.fork
++
++import android.util.Log
++import androidx.room.Dao
++import androidx.room.Entity
++import androidx.room.PrimaryKey
++import androidx.room.Query
++import androidx.room.Upsert
++import com.github.libretube.db.DatabaseHolder.Database
++import com.github.libretube.db.obj.WatchPosition
++import com.github.libretube.extensions.TAG
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.withContext
++import kotlinx.serialization.Serializable
++import retrofit2.HttpException
++
++/**
++ * "Watched", "hidden" or undone, chosen by hand here or on the site. The most recent choice wins.
++ */
++@Entity(tableName = "manualState")
++data class ManualState(
++    @PrimaryKey val videoId: String,
++    val state: String,
++    val changedAt: Long,
++    val synced: Boolean = false
++) {
++    companion object {
++        const val SEEN = "seen"
++        const val HIDDEN = "hidden"
++        const val NONE = "none"
++    }
++}
++
++@Dao
++interface ManualStateDao {
++    @Upsert
++    suspend fun upsert(state: ManualState)
++
++    @Query("SELECT * FROM manualState WHERE videoId = :videoId")
++    suspend fun find(videoId: String): ManualState?
++
++    @Query("SELECT * FROM manualState")
++    suspend fun all(): List<ManualState>
++
++    @Query("SELECT * FROM manualState WHERE synced = 0")
++    suspend fun unsynced(): List<ManualState>
++
++    @Query("SELECT COUNT(*) FROM manualState WHERE synced = 0")
++    fun countUnsynced(): Flow<Int>
++
++    @Query("UPDATE manualState SET synced = 1 WHERE videoId = :videoId AND changedAt = :changedAt")
++    suspend fun markSynced(videoId: String, changedAt: Long)
++}
++
++@Serializable
++data class StateUpload(
++    val title: String?,
++    val channel: String?,
++    val duration_s: Long?,
++    val state: String,
++    val changed_at: Long
++)
++
++@Serializable
++data class RemoteState(val video_id: String, val state: String, val changed_at: Long)
++
++object SiteStates {
++    private val dao get() = ForkDatabase.instance.manualStateDao()
++
++    /**
++     * A choice made on this phone.
++     */
++    suspend fun choose(videoId: String, state: String) = withContext(Dispatchers.IO) {
++        dao.upsert(ManualState(videoId, state, System.currentTimeMillis()))
++        BackendSyncWorker.schedule()
++    }
++
++    /**
++     * Send the choices of the phone, then apply the newer ones of the server.
++     *
++     * @return whether the server received something
++     */
++    suspend fun sync(): Boolean {
++        val pending = dao.unsynced()
++        for (choice in pending) {
++            val video = Database.watchHistoryDao().findById(choice.videoId)
++            Backend.api.putState(
++                choice.videoId,
++                StateUpload(video?.title, video?.uploader, video?.duration, choice.state, choice.changedAt)
++            )
++            dao.markSynced(choice.videoId, choice.changedAt)
++        }
++        val remote = try {
++            Backend.api.getStates()
++        } catch (e: HttpException) {
++            // a server older than 1.2
++            if (e.code() != 404) throw e
++            Log.w(TAG(), "the server has no states")
++            return pending.isNotEmpty()
++        }
++        val local = dao.all().associateBy { it.videoId }
++        for (choice in remote) {
++            if (choice.changed_at <= (local[choice.video_id]?.changedAt ?: 0)) continue
++            apply(choice)
++        }
++        return pending.isNotEmpty()
++    }
++
++    private suspend fun apply(choice: RemoteState) {
++        val positions = Database.watchPositionDao()
++        if (choice.state == ManualState.NONE) {
++            if (positions.findById(choice.video_id)?.position == Long.MAX_VALUE) {
++                positions.deleteByVideoId(choice.video_id)
++            }
++        } else {
++            // the feed hides videos from their position, like "mark as watched"
++            positions.insert(WatchPosition(choice.video_id, Long.MAX_VALUE))
++        }
++        dao.upsert(ManualState(choice.video_id, choice.state, choice.changed_at, synced = true))
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/WatchSession.kt b/app/src/main/java/com/github/libretube/fork/WatchSession.kt
+index 738d663f7..1b37bb66c 100644
+--- a/app/src/main/java/com/github/libretube/fork/WatchSession.kt
++++ b/app/src/main/java/com/github/libretube/fork/WatchSession.kt
+@@ -12,6 +12,7 @@ import androidx.room.Upsert
+ import androidx.room.migration.Migration
+ import androidx.sqlite.db.SupportSQLiteDatabase
+ import com.github.libretube.LibreTubeApp
++import kotlinx.coroutines.flow.Flow
+ 
+ /**
+  * One playback of a video. [watchedMs] is real time spent playing: pauses don't count.
+@@ -28,7 +29,7 @@ data class WatchSession(
+     val forgotten: Boolean = false
+ )
+ 
+-data class WatchTotals(val watchedMs: Long, val maxPositionMs: Long)
++data class WatchTotals(val watchedMs: Long, val maxPositionMs: Long, val lastStartedAt: Long = 0)
+ 
+ data class VideoWatchTotals(val videoId: String, @Embedded val totals: WatchTotals)
+ 
+@@ -37,10 +38,10 @@ interface WatchSessionDao {
+     @Upsert
+     suspend fun upsert(session: WatchSession)
+ 
+-    @Query("SELECT COALESCE(SUM(watchedMs), 0) AS watchedMs, COALESCE(MAX(maxPositionMs), 0) AS maxPositionMs FROM watchSession WHERE videoId = :videoId AND NOT forgotten")
++    @Query("SELECT COALESCE(SUM(watchedMs), 0) AS watchedMs, COALESCE(MAX(maxPositionMs), 0) AS maxPositionMs, COALESCE(MAX(startedAt), 0) AS lastStartedAt FROM watchSession WHERE videoId = :videoId AND NOT forgotten")
+     suspend fun totals(videoId: String): WatchTotals
+ 
+-    @Query("SELECT videoId, SUM(watchedMs) AS watchedMs, MAX(maxPositionMs) AS maxPositionMs FROM watchSession WHERE NOT forgotten GROUP BY videoId")
++    @Query("SELECT videoId, SUM(watchedMs) AS watchedMs, MAX(maxPositionMs) AS maxPositionMs, MAX(startedAt) AS lastStartedAt FROM watchSession WHERE NOT forgotten GROUP BY videoId")
+     suspend fun allTotals(): List<VideoWatchTotals>
+ 
+     @Query("UPDATE watchSession SET forgotten = 1 WHERE videoId = :videoId")
+@@ -53,6 +54,9 @@ interface WatchSessionDao {
+     suspend fun unsynced(limit: Int): List<WatchSession>
+ 
+     // the watched time is compared because the session may have grown during the upload
++    @Query("SELECT COUNT(*) FROM watchSession WHERE synced = 0")
++    fun countUnsynced(): Flow<Int>
++
+     @Query("UPDATE watchSession SET synced = 1 WHERE id = :id AND watchedMs = :watchedMs")
+     suspend fun markSynced(id: String, watchedMs: Long)
+ }
+@@ -60,10 +64,11 @@ interface WatchSessionDao {
+ /**
+  * Separate from the upstream database, whose schema version belongs to upstream.
+  */
+-@Database(entities = [WatchSession::class, PendingRequest::class, CachedVideo::class], version = 2, exportSchema = false)
++@Database(entities = [WatchSession::class, PendingRequest::class, CachedVideo::class, ManualState::class], version = 3, exportSchema = false)
+ abstract class ForkDatabase : RoomDatabase() {
+     abstract fun watchSessionDao(): WatchSessionDao
+     abstract fun outboxDao(): OutboxDao
++    abstract fun manualStateDao(): ManualStateDao
+ 
+     companion object {
+         private val MIGRATION_1_2 = object : Migration(1, 2) {
+@@ -73,9 +78,15 @@ abstract class ForkDatabase : RoomDatabase() {
+             }
+         }
+ 
++        private val MIGRATION_2_3 = object : Migration(2, 3) {
++            override fun migrate(db: SupportSQLiteDatabase) {
++                db.execSQL("CREATE TABLE `manualState` (`videoId` TEXT NOT NULL, `state` TEXT NOT NULL, `changedAt` INTEGER NOT NULL, `synced` INTEGER NOT NULL, PRIMARY KEY(`videoId`))")
++            }
++        }
++
+         val instance by lazy {
+             Room.databaseBuilder(LibreTubeApp.instance, ForkDatabase::class.java, "fork.db")
+-                .addMigrations(MIGRATION_1_2)
++                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                 .build()
+         }
+     }
+diff --git a/app/src/main/java/com/github/libretube/fork/WatchState.kt b/app/src/main/java/com/github/libretube/fork/WatchState.kt
+index 86ff53445..f85e3839d 100644
+--- a/app/src/main/java/com/github/libretube/fork/WatchState.kt
++++ b/app/src/main/java/com/github/libretube/fork/WatchState.kt
+@@ -23,8 +23,16 @@ enum class WatchState(val flag: Int, @StringRes val label: Int) {
+ 
+         /**
+          * @param positionMs the stored watch position, [Long.MAX_VALUE] if marked as watched by hand
++         * @param manual the choice made by hand, which holds until the video is played again
+          */
+-        fun of(totals: WatchTotals, positionMs: Long?, durationSeconds: Long?): WatchState = when {
++        fun of(
++            totals: WatchTotals,
++            positionMs: Long?,
++            durationSeconds: Long?,
++            manual: ManualState? = null
++        ): WatchState = when {
++            manual != null && manual.changedAt >= totals.lastStartedAt && manual.state == ManualState.SEEN -> SEEN
++            manual != null && manual.changedAt >= totals.lastStartedAt && manual.state == ManualState.HIDDEN -> HIDDEN
+             totals.watchedMs > 0 ->
+                 if (isFinished(totals.maxPositionMs, durationSeconds)) SEEN else STARTED
+ 
+@@ -64,7 +72,8 @@ data class WatchInfo(val state: WatchState, val watchedMs: Long) {
+ suspend fun WatchHistoryItem.loadWatchInfo(): WatchInfo {
+     val totals = ForkDatabase.instance.watchSessionDao().totals(videoId)
+     val position = DatabaseHelper.getWatchPosition(videoId)
+-    return WatchInfo(WatchState.of(totals, position, duration), totals.watchedMs)
++    val manual = ForkDatabase.instance.manualStateDao().find(videoId)
++    return WatchInfo(WatchState.of(totals, position, duration, manual), totals.watchedMs)
+ }
+ 
+ /**
+@@ -73,5 +82,8 @@ suspend fun WatchHistoryItem.loadWatchInfo(): WatchInfo {
+ suspend fun loadWatchStates(): (WatchHistoryItem) -> WatchState {
+     val totals = ForkDatabase.instance.watchSessionDao().allTotals().associate { it.videoId to it.totals }
+     val positions = Database.watchPositionDao().getAll().associate { it.videoId to it.position }
+-    return { WatchState.of(totals[it.videoId] ?: WatchTotals(0, 0), positions[it.videoId], it.duration) }
++    val manual = ForkDatabase.instance.manualStateDao().all().associateBy { it.videoId }
++    return {
++        WatchState.of(totals[it.videoId] ?: WatchTotals(0, 0), positions[it.videoId], it.duration, manual[it.videoId])
++    }
+ }
+diff --git a/app/src/main/java/com/github/libretube/services/AbstractPlayerService.kt b/app/src/main/java/com/github/libretube/services/AbstractPlayerService.kt
+index 7f3a27703..2209a0a43 100644
+--- a/app/src/main/java/com/github/libretube/services/AbstractPlayerService.kt
++++ b/app/src/main/java/com/github/libretube/services/AbstractPlayerService.kt
+@@ -78,9 +78,14 @@ abstract class AbstractPlayerService : MediaLibraryService(), MediaLibrarySessio
+ 
+     // writes are serialized so that an older state never replaces a newer one
+     private val watchSessionScope = CoroutineScope(Dispatchers.IO.limitedParallelism(1))
+-    private val watchSessionTracker = WatchSessionTracker(SystemClock::elapsedRealtime) { session ->
++    private var lastSessionUpload = 0L
++    private val watchSessionTracker: WatchSessionTracker = WatchSessionTracker(SystemClock::elapsedRealtime) { session ->
++        // a paused video or one that just started is sent at once, then every 30 seconds
++        val isDue = exoPlayer?.isPlaying != true || SystemClock.elapsedRealtime() - lastSessionUpload >= 30_000
++        if (isDue) lastSessionUpload = SystemClock.elapsedRealtime()
+         if (PlayerHelper.watchHistoryEnabled) watchSessionScope.launch {
+             ForkDatabase.instance.watchSessionDao().upsert(session)
++            if (isDue) BackendSyncWorker.schedule()
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/github/libretube/ui/fragments/SubscriptionsFragment.kt b/app/src/main/java/com/github/libretube/ui/fragments/SubscriptionsFragment.kt
+index e3b390163..fc84fd07a 100644
+--- a/app/src/main/java/com/github/libretube/ui/fragments/SubscriptionsFragment.kt
++++ b/app/src/main/java/com/github/libretube/ui/fragments/SubscriptionsFragment.kt
+@@ -12,6 +12,8 @@ import androidx.fragment.app.activityViewModels
+ import androidx.lifecycle.lifecycleScope
+ import androidx.recyclerview.widget.GridLayoutManager
+ import androidx.recyclerview.widget.RecyclerView
++import com.github.libretube.fork.ManualState
++import com.github.libretube.fork.SiteStates
+ import com.github.libretube.R
+ import com.github.libretube.api.obj.StreamItem
+ import com.github.libretube.constants.IntentData
+@@ -393,6 +395,7 @@ class SubscriptionsFragment : DynamicLayoutManagerFragment(R.layout.fragment_sub
+             withContext(Dispatchers.IO) {
+                 DatabaseHolder.Database.watchPositionDao()
+                     .insert(WatchPosition(videoId, Long.MAX_VALUE))
++                SiteStates.choose(videoId, ManualState.HIDDEN)
+                 if (PlayerHelper.watchHistoryEnabled) {
+                     DatabaseHelper.addToWatchHistory(item.toWatchHistoryItem(videoId))
+                 }
+diff --git a/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt b/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
+index 56a66fa75..aa0bc6568 100644
+--- a/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
++++ b/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
+@@ -14,7 +14,9 @@ import com.github.libretube.db.obj.WatchPosition
+ import com.github.libretube.enums.ShareObjectType
+ import com.github.libretube.extensions.parcelable
+ import com.github.libretube.extensions.toID
++import com.github.libretube.fork.ManualState
+ import com.github.libretube.fork.NotesSheet
++import com.github.libretube.fork.SiteStates
+ import com.github.libretube.helpers.DownloadHelper
+ import com.github.libretube.helpers.NavigationHelper
+ import com.github.libretube.fork.ForkDatabase
+@@ -115,6 +117,7 @@ class VideoOptionsBottomSheet : BaseBottomSheet() {
+                     val watchPosition = WatchPosition(videoId, Long.MAX_VALUE)
+                     withContext(Dispatchers.IO) {
+                         DatabaseHolder.Database.watchPositionDao().insert(watchPosition)
++                        SiteStates.choose(videoId, ManualState.HIDDEN)
+ 
+                         if (PlayerHelper.watchHistoryEnabled) {
+                             DatabaseHelper.addToWatchHistory(streamItem.toWatchHistoryItem(videoId))
+@@ -137,6 +140,7 @@ class VideoOptionsBottomSheet : BaseBottomSheet() {
+                         DatabaseHolder.Database.watchPositionDao().deleteByVideoId(videoId)
+                         DatabaseHolder.Database.watchHistoryDao().deleteByVideoId(videoId)
+                         ForkDatabase.instance.watchSessionDao().forget(videoId)
++                        SiteStates.choose(videoId, ManualState.NONE)
+                     }
+                     setFragmentResult(VIDEO_OPTIONS_SHEET_REQUEST_KEY, bundleOf())
+                 }
+diff --git a/app/src/test/java/com/github/libretube/fork/WatchSessionTest.kt b/app/src/test/java/com/github/libretube/fork/WatchSessionTest.kt
+index 7071ecb49..b8f154d0d 100644
+--- a/app/src/test/java/com/github/libretube/fork/WatchSessionTest.kt
++++ b/app/src/test/java/com/github/libretube/fork/WatchSessionTest.kt
+@@ -67,6 +67,16 @@ class WatchSessionTest {
+         assertTrue(saved.isEmpty())
+     }
+ 
++    @Test
++    fun aChoiceMadeByHandHoldsUntilPlayedAgain() {
++        val watched = WatchTotals(30_000, 30_000, lastStartedAt = 100)
++        val hidden = ManualState("a", ManualState.HIDDEN, changedAt = 200)
++        assertEquals(WatchState.HIDDEN, WatchState.of(watched, null, 600, hidden))
++        assertEquals(WatchState.STARTED, WatchState.of(watched.copy(lastStartedAt = 300), null, 600, hidden))
++        assertEquals(WatchState.SEEN, WatchState.of(watched, null, 600, hidden.copy(state = ManualState.SEEN)))
++        assertEquals(WatchState.STARTED, WatchState.of(watched, null, 600, hidden.copy(state = ManualState.NONE)))
++    }
++
+     @Test
+     fun states() {
+         val none = WatchTotals(0, 0)
+-- 
+2.47.3
+
