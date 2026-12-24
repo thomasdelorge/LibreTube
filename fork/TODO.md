@@ -11,7 +11,7 @@ Ce qui reste à faire dans l'app. Le serveur et le site ont leur liste : [libret
 - **Finir** : supprimer la ligne et la section dans le commit qui règle le point, et citer `T-NN` dans son message. Un numéro ne resert jamais.
 - Un point ajouté n'est pas une autorisation de le faire : un agent ne traite que les points qu'on lui désigne.
 
-Prochain numéro : **T-10**
+Prochain numéro : **T-11**
 
 ## 🗂️ Récap
 
@@ -26,6 +26,7 @@ Prochain numéro : **T-10**
 | T-07 | 🔵 À faire | Onglet « Mes avis » avec recherche | T-09 |
 | T-08 | 🔵 À faire | Appliquer les changements faits sur le site | T-12 |
 | T-09 | 🔵 À faire | Repérer les vidéos avec transcript ou résumé | T-13 |
+| T-10 | 🔵 À faire | Prendre les réglages du serveur | T-15 |
 
 La colonne « Serveur » donne le point lié dans `TODO.md` de `libretube-server`. Chaque changement de l'app : patch dans `fork/`, `REVISION` augmentée (voir [README](README.md)).
 
@@ -90,3 +91,10 @@ Dans l'historique de l'app, une icône montre qu'une vidéo a un transcript, une
 
 - L'app ne le sait pas pour toute la liste : demande d'abord la route côté serveur (T-13 là-bas), lue avec la synchronisation (T-02).
 - Garder la dernière réponse sur le téléphone pour l'afficher hors ligne. Sans serveur réglé : aucune icône.
+
+## T-10 — Réglages du serveur
+
+Le modèle de résumé se règle à un seul endroit, sur le serveur.
+
+- Aujourd'hui l'app a son propre réglage (patch `0006`) et l'envoie avec chaque demande de résumé.
+- À faire : retirer ce réglage, ou l'afficher et le modifier depuis le serveur. Route à faire d'abord côté serveur (T-15 là-bas).
