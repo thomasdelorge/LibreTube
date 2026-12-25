@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Fri, 25 Dec 2026 13:20:51 +0100
+Subject: [PATCH] feat: take up the videos started on the site
+
+GET /api/positions gives where the latest session of a started video got.
+Only what is newer than the sessions of this phone is taken, and once.
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../java/com/github/libretube/fork/Backend.kt |  3 +
+ .../libretube/fork/BackendSyncWorker.kt       |  1 +
+ .../github/libretube/fork/SitePositions.kt    | 88 +++++++++++++++++++
+ .../com/github/libretube/fork/WatchSession.kt |  4 +
+ .../libretube/fork/SitePositionsTest.kt       | 14 +++
+ 5 files changed, 110 insertions(+)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/SitePositions.kt
+ create mode 100644 app/src/test/java/com/github/libretube/fork/SitePositionsTest.kt
+
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index f70fd3c18..ab67e8c07 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -113,6 +113,9 @@ interface BackendApi {
+     @POST("api/library")
+     suspend fun syncLibrary(@Body changes: List<LibraryObject>): List<LibraryObject>
+ 
++    @GET("api/positions")
++    suspend fun getPositions(): List<RemotePosition>
++
+     @GET("api/states")
+     suspend fun getStates(): List<RemoteState>
+ 
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+index f97a61a60..657123da4 100644
+--- a/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
++++ b/app/src/main/java/com/github/libretube/fork/BackendSyncWorker.kt
+@@ -100,6 +100,7 @@ class BackendSyncWorker(context: Context, parameters: WorkerParameters) :
+                 Outbox::flush,
+                 ::uploadSessions,
+                 SiteStates::sync,
++                SitePositions::sync,
+                 Subscriptions::sync,
+                 Subscriptions::sendFeed,
+                 Library::sync,
+diff --git a/app/src/main/java/com/github/libretube/fork/SitePositions.kt b/app/src/main/java/com/github/libretube/fork/SitePositions.kt
+new file mode 100644
+index 000000000..395e04ee0
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/SitePositions.kt
+@@ -0,0 +1,88 @@
++package com.github.libretube.fork
++
++import android.util.Log
++import androidx.core.content.edit
++import com.github.libretube.db.DatabaseHolder.Database
++import com.github.libretube.db.obj.WatchHistoryItem
++import com.github.libretube.db.obj.WatchPosition
++import com.github.libretube.extensions.TAG
++import com.github.libretube.helpers.PlayerHelper
++import kotlinx.serialization.Serializable
++import retrofit2.HttpException
++
++/**
++ * A video started and not finished, on the site or on a phone.
++ */
++@Serializable
++data class RemotePosition(
++    val video_id: String,
++    val title: String?,
++    val channel: String?,
++    val duration_s: Long?,
++    val position_ms: Long,
++    val watched_at: Long
++)
++
++/**
++ * Takes up on this phone what was started elsewhere, mostly on the site.
++ */
++object SitePositions {
++    /**
++     * @return false, as nothing is sent: the watch sessions already tell the server where this phone is
++     */
++    suspend fun sync(): Boolean {
++        val remote = try {
++            Backend.api.getPositions()
++        } catch (e: HttpException) {
++            // a server older than 1.8
++            if (e.code() != 404) throw e
++            Log.w(TAG(), "the server has no positions")
++            return false
++        }
++        val sessions = ForkDatabase.instance.watchSessionDao()
++        val marks = ForkDatabase.instance.manualStateDao()
++        // oldest first: the latest one ends up on top of the history
++        for (video in remote.sortedBy { it.watched_at }) {
++            // taken once: a video removed from the history here does not come back
++            val key = "position_${video.video_id}"
++            val seen = "${video.watched_at}:${video.position_ms}"
++            if (Backend.prefs.getString(key, null) == seen) continue
++
++            val mark = marks.find(video.video_id)
++            if (isNewer(video.watched_at, sessions.lastStartedAt(video.video_id), mark?.changedAt)) {
++                apply(video)
++                // watched again since "watched" or "hidden" was chosen
++                if (mark != null) {
++                    marks.upsert(ManualState(video.video_id, ManualState.NONE, video.watched_at, synced = true))
++                }
++            }
++            Backend.prefs.edit { putString(key, seen) }
++        }
++        return false
++    }
++
++    fun isNewer(watchedAt: Long, lastStartedHere: Long, markedAt: Long?) =
++        watchedAt > maxOf(lastStartedHere, markedAt ?: 0)
++
++    private suspend fun apply(video: RemotePosition) {
++        val positions = Database.watchPositionDao()
++        // without the history no session says when this phone played it: keep its own position
++        val keepOwn = !PlayerHelper.watchHistoryEnabled && positions.findById(video.video_id) != null
++        if (PlayerHelper.watchPositionsAny && !keepOwn) {
++            positions.insert(WatchPosition(video.video_id, video.position_ms))
++        }
++        if (!PlayerHelper.watchHistoryEnabled) return
++
++        // "continue watching" reads the latest entries of the history: inserting again moves it there
++        val history = Database.watchHistoryDao()
++        history.insert(
++            history.findById(video.video_id) ?: WatchHistoryItem(
++                videoId = video.video_id,
++                title = video.title,
++                uploader = video.channel,
++                thumbnailUrl = "https://i.ytimg.com/vi/${video.video_id}/mqdefault.jpg",
++                duration = video.duration_s
++            )
++        )
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/WatchSession.kt b/app/src/main/java/com/github/libretube/fork/WatchSession.kt
+index 50a960f41..3d018dd79 100644
+--- a/app/src/main/java/com/github/libretube/fork/WatchSession.kt
++++ b/app/src/main/java/com/github/libretube/fork/WatchSession.kt
+@@ -44,6 +44,10 @@ interface WatchSessionDao {
+     @Query("SELECT videoId, SUM(watchedMs) AS watchedMs, MAX(maxPositionMs) AS maxPositionMs, MAX(startedAt) AS lastStartedAt FROM watchSession WHERE NOT forgotten GROUP BY videoId")
+     suspend fun allTotals(): List<VideoWatchTotals>
+ 
++    // forgotten ones too: what was removed from the history must not come back from the server
++    @Query("SELECT COALESCE(MAX(startedAt), 0) FROM watchSession WHERE videoId = :videoId")
++    suspend fun lastStartedAt(videoId: String): Long
++
+     @Query("UPDATE watchSession SET forgotten = 1 WHERE videoId = :videoId")
+     suspend fun forget(videoId: String)
+ 
+diff --git a/app/src/test/java/com/github/libretube/fork/SitePositionsTest.kt b/app/src/test/java/com/github/libretube/fork/SitePositionsTest.kt
+new file mode 100644
+index 000000000..54d8f7e40
+--- /dev/null
++++ b/app/src/test/java/com/github/libretube/fork/SitePositionsTest.kt
+@@ -0,0 +1,14 @@
++package com.github.libretube.fork
++
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class SitePositionsTest {
++    @Test
++    fun `only what is newer than this phone is taken`() {
++        assertTrue(SitePositions.isNewer(20, lastStartedHere = 10, markedAt = null))
++        assertFalse(SitePositions.isNewer(10, lastStartedHere = 10, markedAt = null)) // its own session
++        assertFalse(SitePositions.isNewer(20, lastStartedHere = 10, markedAt = 30))
++    }
++}
+-- 
+2.47.3
+
