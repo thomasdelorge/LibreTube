@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Fri, 25 Dec 2026 13:39:54 +0100
+Subject: [PATCH] feat: open the review and the summary of a video apart
+
+Two entries in the menu of a video and two buttons under the player, instead
+of one sheet with two tabs.
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../com/github/libretube/fork/NotesSheet.kt   | 24 ++++++-------------
+ .../libretube/ui/fragments/PlayerFragment.kt  |  7 ++++++
+ .../ui/sheets/VideoOptionsBottomSheet.kt      | 11 ++++++++-
+ .../main/res/layout-land/fragment_player.xml  |  6 +++++
+ app/src/main/res/layout/fork_notes_sheet.xml  |  6 -----
+ app/src/main/res/layout/fragment_player.xml   |  6 +++++
+ app/src/main/res/values-fr/fork_strings.xml   |  3 ++-
+ app/src/main/res/values/fork_strings.xml      |  3 ++-
+ 8 files changed, 40 insertions(+), 26 deletions(-)
+
+diff --git a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+index e98eff417..baaf09689 100644
+--- a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
++++ b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+@@ -41,7 +41,6 @@ import com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
+ import com.google.android.material.card.MaterialCardView
+ import com.google.android.material.color.MaterialColors
+ import com.google.android.material.dialog.MaterialAlertDialogBuilder
+-import com.google.android.material.tabs.TabLayout
+ import com.google.android.material.textfield.TextInputEditText
+ import java.io.IOException
+ import java.util.UUID
+@@ -63,7 +62,7 @@ interface PlaybackHost {
+ }
+ 
+ /**
+- * Rating, comments and summary of a video.
++ * Either the rating and the comments of a video, or its transcript and summary.
+  */
+ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     private var _binding: ForkNotesSheetBinding? = null
+@@ -98,19 +97,9 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+ 
+         // the next video can start while the sheet is open
+         binding.title.text = video.title
+-        listOf(R.string.fork_comments, R.string.fork_summary).forEach {
+-            binding.tabs.addTab(binding.tabs.newTab().setText(it))
+-        }
+-        binding.tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+-            override fun onTabSelected(tab: TabLayout.Tab) {
+-                binding.scroll.scrollTo(0, 0)
+-                binding.commentsPage.isVisible = tab.position == 0
+-                binding.summaryPage.isVisible = tab.position == 1
+-            }
+-
+-            override fun onTabUnselected(tab: TabLayout.Tab) = Unit
+-            override fun onTabReselected(tab: TabLayout.Tab) = Unit
+-        })
++        val showsSummary = requireArguments().getBoolean(SUMMARY_ARG)
++        binding.commentsPage.isVisible = !showsSummary
++        binding.summaryPage.isVisible = showsSummary
+ 
+         setupRating()
+         setupComposer()
+@@ -458,9 +447,10 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+             R.string.fork_rating_5
+         )
+         private const val DRAFT = "draft_"
++        private const val SUMMARY_ARG = "summary"
+ 
+-        fun of(video: StreamItem) = NotesSheet().apply {
+-            arguments = bundleOf(IntentData.streamItem to video)
++        fun of(video: StreamItem, summary: Boolean = false) = NotesSheet().apply {
++            arguments = bundleOf(IntentData.streamItem to video, SUMMARY_ARG to summary)
+         }
+     }
+ }
+diff --git a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+index 52442061a..c71933b95 100644
+--- a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
++++ b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+@@ -758,6 +758,13 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+             NotesSheet.of(streams.toStreamItem(videoId)).show(childFragmentManager)
+         }
+ 
++        binding.relPlayerSummary.setOnClickListener {
++            if (!::streams.isInitialized) return@setOnClickListener
++
++            updateMaxSheetHeight()
++            NotesSheet.of(streams.toStreamItem(videoId), summary = true).show(childFragmentManager)
++        }
++
+         binding.relPlayerSave.setOnClickListener {
+             if (!::streams.isInitialized) return@setOnClickListener
+ 
+diff --git a/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt b/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
+index aa0bc6568..d26042bee 100644
+--- a/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
++++ b/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
+@@ -56,7 +56,13 @@ class VideoOptionsBottomSheet : BaseBottomSheet() {
+             optionsList += getOptionsForNotActivePlayback(videoId)
+         }
+ 
+-        optionsList += listOf(R.string.fork_review_and_notes, R.string.addToPlaylist, R.string.download, R.string.share)
++        optionsList += listOf(
++            R.string.fork_review_and_notes,
++            R.string.fork_transcript_and_summary,
++            R.string.addToPlaylist,
++            R.string.download,
++            R.string.share
++        )
+         if (streamItem.isLive) optionsList.remove(R.string.download)
+ 
+         setSimpleItems(optionsList.map { getString(it) }) { which ->
+@@ -75,6 +81,9 @@ class VideoOptionsBottomSheet : BaseBottomSheet() {
+                 R.string.fork_review_and_notes -> {
+                     NotesSheet.of(streamItem).show(parentFragmentManager)
+                 }
++                R.string.fork_transcript_and_summary -> {
++                    NotesSheet.of(streamItem, summary = true).show(parentFragmentManager)
++                }
+                 // Add Video to Playlist Dialog
+                 R.string.addToPlaylist -> {
+                     AddToPlaylistDialog().apply {
+diff --git a/app/src/main/res/layout-land/fragment_player.xml b/app/src/main/res/layout-land/fragment_player.xml
+index 0960001cf..76975e45f 100644
+--- a/app/src/main/res/layout-land/fragment_player.xml
++++ b/app/src/main/res/layout-land/fragment_player.xml
+@@ -49,6 +49,12 @@
+                         android:text="@string/fork_comments"
+                         app:icon="@drawable/ic_edit" />
+ 
++                    <com.google.android.material.button.MaterialButton
++                        android:id="@+id/relPlayer_summary"
++                        style="@style/PlayerActionsButton"
++                        android:text="@string/fork_transcript_and_summary"
++                        app:icon="@drawable/ic_fork_summary" />
++
+                     <com.google.android.material.button.MaterialButton
+                         android:id="@+id/relPlayer_share"
+                         style="@style/PlayerActionsButton"
+diff --git a/app/src/main/res/layout/fork_notes_sheet.xml b/app/src/main/res/layout/fork_notes_sheet.xml
+index d553366c8..a3ab86cea 100644
+--- a/app/src/main/res/layout/fork_notes_sheet.xml
++++ b/app/src/main/res/layout/fork_notes_sheet.xml
+@@ -30,12 +30,6 @@
+                 android:textColor="?attr/colorOnSurface"
+                 android:textStyle="bold" />
+ 
+-            <com.google.android.material.tabs.TabLayout
+-                android:id="@+id/tabs"
+-                android:layout_width="match_parent"
+-                android:layout_height="wrap_content"
+-                android:background="@android:color/transparent" />
+-
+             <com.google.android.material.progressindicator.LinearProgressIndicator
+                 android:id="@+id/progress"
+                 android:layout_width="match_parent"
+diff --git a/app/src/main/res/layout/fragment_player.xml b/app/src/main/res/layout/fragment_player.xml
+index 85b904ac9..8a3a88bbe 100644
+--- a/app/src/main/res/layout/fragment_player.xml
++++ b/app/src/main/res/layout/fragment_player.xml
+@@ -49,6 +49,12 @@
+                         android:text="@string/fork_comments"
+                         app:icon="@drawable/ic_edit" />
+ 
++                    <com.google.android.material.button.MaterialButton
++                        android:id="@+id/relPlayer_summary"
++                        style="@style/PlayerActionsButton"
++                        android:text="@string/fork_transcript_and_summary"
++                        app:icon="@drawable/ic_fork_summary" />
++
+                     <com.google.android.material.button.MaterialButton
+                         android:id="@+id/relPlayer_share"
+                         style="@style/PlayerActionsButton"
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index 46d347681..e4861f39c 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -26,7 +26,8 @@
+     <string name="fork_show_transcript">Afficher le transcript</string>
+     <string name="fork_summary_model">Modèle de résumé</string>
+     <string name="fork_comments">Mon avis</string>
+-    <string name="fork_review_and_notes">Mon avis et résumé</string>
++    <string name="fork_review_and_notes">Mon avis et commentaires</string>
++    <string name="fork_transcript_and_summary">Transcript et résumé</string>
+     <string name="fork_comment">Ajouter un commentaire</string>
+     <string name="fork_rating_1">Nul</string>
+     <string name="fork_rating_2">Bof</string>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index e878b8582..77bfa75dd 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -26,7 +26,8 @@
+     <string name="fork_show_transcript">Show the transcript</string>
+     <string name="fork_summary_model">Summary model</string>
+     <string name="fork_comments">My review</string>
+-    <string name="fork_review_and_notes">My review and summary</string>
++    <string name="fork_review_and_notes">My review and comments</string>
++    <string name="fork_transcript_and_summary">Transcript and summary</string>
+     <string name="fork_comment">Add a comment</string>
+     <string name="fork_rating_1">Bad</string>
+     <string name="fork_rating_2">Meh</string>
+-- 
+2.47.3
+
