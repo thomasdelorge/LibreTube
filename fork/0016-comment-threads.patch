@@ -1,0 +1,420 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Sun, 27 Dec 2026 02:20:11 +0100
+Subject: [PATCH] feat: show the comments of the server as threads, and reply
+ to them
+
+---
+ .../java/com/github/libretube/fork/Backend.kt |  47 ++++++
+ .../com/github/libretube/fork/NotesSheet.kt   | 156 ++++++++++++++++--
+ .../java/com/github/libretube/fork/Outbox.kt  |   4 +
+ app/src/main/res/layout/fork_notes_sheet.xml  |  18 ++
+ app/src/main/res/values-fr/fork_strings.xml   |   7 +
+ app/src/main/res/values/fork_dimens.xml       |   1 +
+ app/src/main/res/values/fork_strings.xml      |   7 +
+ 7 files changed, 227 insertions(+), 13 deletions(-)
+
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index ab67e8c07..659b034be 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -43,6 +43,43 @@ data class ViewUpload(
+ @Serializable
+ data class Comment(val id: String, val position_s: Long?, val text: String, val created_at: Long)
+ 
++/**
++ * A comment of the personal server: private, or a post that every member sees. Not a YouTube comment.
++ *
++ * @param author the name of the member, null for a private comment
++ */
++@Serializable
++data class CommentThread(
++    val id: String,
++    val public: Boolean,
++    val mine: Boolean,
++    val author: String?,
++    val text: String,
++    val created_at: Long,
++    val position_s: Long?,
++    val replies: List<ThreadReply> = emptyList()
++)
++
++@Serializable
++data class ThreadReply(
++    val id: String,
++    val mine: Boolean,
++    val author: String?,
++    val text: String,
++    val created_at: Long
++)
++
++@Serializable
++data class MessageUpload(
++    val title: String?,
++    val channel: String?,
++    val duration_s: Long?,
++    val position_s: Long?,
++    val text: String,
++    val public: Boolean,
++    val parent_id: String?
++)
++
+ @Serializable
+ data class VideoState(
+     val rating: Int? = null,
+@@ -137,6 +174,16 @@ interface BackendApi {
+     @GET("api/videos/{id}")
+     suspend fun getVideo(@Path("id") videoId: String): VideoState
+ 
++    @GET("api/videos/{id}/threads")
++    suspend fun getThreads(@Path("id") videoId: String): List<CommentThread>
++
++    @PUT("api/videos/{id}/threads/{message}")
++    suspend fun putMessage(
++        @Path("id") videoId: String,
++        @Path("message") messageId: String,
++        @Body message: MessageUpload
++    )
++
+     @PUT
+     suspend fun put(@Url path: String, @Body body: RequestBody)
+ 
+diff --git a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+index baaf09689..286f002af 100644
+--- a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
++++ b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+@@ -5,8 +5,10 @@ import android.os.Bundle
+ import android.text.format.DateUtils
+ import android.view.View
+ import android.view.ViewGroup
++import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+ import android.view.WindowManager
+ import android.widget.FrameLayout
++import android.widget.LinearLayout
+ import android.widget.TextView
+ import androidx.annotation.StringRes
+ import androidx.annotation.StyleRes
+@@ -38,6 +40,7 @@ import com.github.libretube.ui.sheets.ExpandablePlayerSheet
+ import com.google.android.material.R.style.TextAppearance_Material3_BodyLarge
+ import com.google.android.material.R.style.TextAppearance_Material3_BodyMedium
+ import com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
++import com.google.android.material.button.MaterialButton
+ import com.google.android.material.card.MaterialCardView
+ import com.google.android.material.color.MaterialColors
+ import com.google.android.material.dialog.MaterialAlertDialogBuilder
+@@ -52,6 +55,7 @@ import kotlinx.coroutines.ensureActive
+ import kotlinx.coroutines.flow.debounce
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
++import retrofit2.HttpException
+ 
+ /**
+  * Implemented by the fragment that plays the video, if there is one.
+@@ -80,6 +84,12 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     // the moment when the user started to write
+     private var momentS: Long? = null
+ 
++    // null while the server can't be reached, or is older than 1.10
++    private var threads: List<CommentThread>? = null
++
++    // kept until it is sent, so that a second try doesn't post twice
++    private var postId = UUID.randomUUID().toString()
++
+     override fun getSheetMaxHeightPx() =
+         if (parentFragment is PlaybackHost) commonPlayerViewModel.maxSheetHeightPx
+         else ViewGroup.LayoutParams.MATCH_PARENT
+@@ -115,6 +125,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+             request {
+                 try {
+                     Outbox.refresh(videoId)?.let { state = it }
++                    loadThreads()
+                 } catch (e: IOException) {
+                     if (e is BackendNotConfigured) throw e
+                     showMessage(getString(R.string.fork_offline))
+@@ -129,6 +140,14 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         }
+     }
+ 
++    private suspend fun loadThreads() {
++        try {
++            threads = Backend.api.getThreads(videoId)
++        } catch (e: HttpException) {
++            if (e.code() != 404) throw e // an older server has no threads
++        }
++    }
++
+     private fun showState() {
+         showRating()
+         showComments()
+@@ -221,6 +240,10 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         showComposer()
+ 
+         binding.send.setOnClickListener {
++            if (binding.isPublic.isChecked) {
++                publish()
++                return@setOnClickListener
++            }
+             val comment = Comment(
+                 id = UUID.randomUUID().toString(),
+                 position_s = momentS.takeIf { binding.withMoment.isChecked },
+@@ -232,6 +255,55 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         }
+     }
+ 
++    private fun publish() {
++        val message = message(binding.comment.text.toString().trim(), true, null,
++            momentS.takeIf { binding.withMoment.isChecked })
++        binding.comment.isEnabled = false
++        binding.send.isEnabled = false
++        send(postId, message) { isSent ->
++            binding.comment.isEnabled = true
++            if (isSent) {
++                postId = UUID.randomUUID().toString()
++                binding.isPublic.isChecked = false
++                binding.comment.text = null
++            }
++            showComposer()
++        }
++    }
++
++    private fun message(text: String, public: Boolean, parentId: String?, positionS: Long?) =
++        MessageUpload(video.title, video.uploaderName, video.duration, positionS, text, public, parentId)
++
++    /**
++     * Sent at once, without the queue of the phone: [done] gets the text back if it fails.
++     */
++    private fun send(id: String, message: MessageUpload, done: (isSent: Boolean) -> Unit) = request {
++        var isSent = false
++        try {
++            Backend.api.putMessage(videoId, id, message)
++            isSent = true
++            if (!message.public) {
++                state = Outbox.add(
++                    videoId,
++                    Comment(id, message.position_s, message.text, System.currentTimeMillis())
++                )
++            }
++        } finally {
++            if (_binding != null) done(isSent)
++        }
++        loadThreads()
++        showComments()
++    }
++
++    private fun reply(thread: CommentThread, id: String = UUID.randomUUID().toString(), draft: String = "") {
++        val title = if (thread.public) R.string.fork_reply_public else R.string.fork_reply_private
++        askText(title, draft, R.string.fork_send) { text ->
++            send(id, message(text, thread.public, thread.id, null)) { isSent ->
++                if (!isSent) reply(thread, id, text)
++            }
++        }
++    }
++
+     private fun showComposer() {
+         binding.send.isEnabled = !binding.comment.text.isNullOrBlank()
+         binding.withMoment.text = momentS?.let { getString(R.string.fork_at, DateUtils.formatElapsedTime(it)) }
+@@ -253,14 +325,68 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     private val Comment.path get() = "comments/$id"
+ 
+     private fun showComments() {
+-        binding.commentsEmpty.isVisible = state.comments.isEmpty()
+-        binding.comments.removeAllViews()
+-        for (comment in state.comments) {
+-            val row = addTimedRow(binding.comments, comment.position_s, comment.text)
+-            row.waiting.isVisible = pendingPaths.any { it.endsWith(comment.path) }
+-            row.menu.isVisible = true
+-            row.menu.setOnClickListener { showMenu(it, comment) }
++        binding.isPublic.isVisible = threads != null
++        val local = state.comments.associateBy { it.id }
++        val shown = mutableSetOf<String>()
++        val blocks = threads.orEmpty().mapNotNull { thread ->
++            // a private comment is read from the phone, where it may be newer than on the server
++            val own = local[thread.id]
++            if (!thread.public && own == null) return@mapNotNull null
++            val block = newBlock()
++            if (own != null && !thread.public) {
++                shown += own.id
++                addComment(block, own, header(null, true, false, own.created_at))
++            } else {
++                val header = header(thread.author, thread.mine, true, thread.created_at)
++                addTimedRow(block, thread.position_s, withHeader(header, thread.text))
++            }
++            for (reply in thread.replies) {
++                val ownReply = local[reply.id]
++                val row = if (thread.public) {
++                    val header = header(reply.author, reply.mine, true, reply.created_at)
++                    addTimedRow(block, null, withHeader(header, reply.text))
++                } else if (ownReply != null) {
++                    shown += ownReply.id
++                    addComment(block, ownReply, header(null, true, false, ownReply.created_at))
++                } else continue
++                row.root.setPaddingRelative(resources.getDimensionPixelSize(R.dimen.fork_reply_indent), 0, 0, 0)
++            }
++            val button = MaterialButton(
++                requireContext(), null, android.R.attr.borderlessButtonStyle
++            )
++            button.setText(R.string.fork_reply)
++            button.setOnClickListener { reply(thread) }
++            block.addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
++            block
++        }
++        // not known as a thread yet: just written, or the server has no threads
++        val others = state.comments.filter { it.id !in shown }.map { comment ->
++            newBlock().also { addComment(it, comment, header(null, true, false, comment.created_at)) }
+         }
++        binding.comments.removeAllViews()
++        (others + blocks).forEach(binding.comments::addView)
++        binding.commentsEmpty.isVisible = others.isEmpty() && blocks.isEmpty()
++    }
++
++    private fun newBlock() = LinearLayout(requireContext()).apply { orientation = LinearLayout.VERTICAL }
++
++    private fun header(author: String?, mine: Boolean, public: Boolean, createdAt: Long): String {
++        val name = if (mine) getString(R.string.fork_you) else author.orEmpty()
++        val audience = getString(if (public) R.string.fork_public else R.string.fork_private)
++        return "$name · $audience · ${DateUtils.getRelativeTimeSpanString(createdAt)}"
++    }
++
++    private fun withHeader(header: String, text: String) = buildSpannedString {
++        bold { appendLine(header) }
++        append(text)
++    }
++
++    private fun addComment(parent: ViewGroup, comment: Comment, header: String): ForkTimedRowBinding {
++        val row = addTimedRow(parent, comment.position_s, withHeader(header, comment.text))
++        row.waiting.isVisible = pendingPaths.any { it.endsWith(comment.path) }
++        row.menu.isVisible = true
++        row.menu.setOnClickListener { showMenu(it, comment) }
++        return row
+     }
+ 
+     private fun showMenu(anchor: View, comment: Comment) {
+@@ -271,22 +397,26 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     }
+ 
+     private fun edit(comment: Comment) {
++        askText(R.string.fork_edit, comment.text, R.string.save) { saveComment(comment.copy(text = it)) }
++    }
++
++    private fun askText(@StringRes title: Int, text: String, @StringRes ok: Int, done: (String) -> Unit) {
+         val field = TextInputEditText(requireContext())
+         field.inputType = binding.comment.inputType
+         field.filters = binding.comment.filters
+-        field.setText(comment.text)
+-        field.setSelection(comment.text.length)
++        field.setText(text)
++        field.setSelection(field.length())
+         val margin = resources.getDimensionPixelSize(R.dimen.fork_dialog_margin)
+         MaterialAlertDialogBuilder(requireContext())
+-            .setTitle(R.string.fork_edit)
++            .setTitle(title)
+             .setView(FrameLayout(requireContext()).apply {
+                 setPadding(margin, 0, margin, 0)
+                 addView(field)
+             })
+             .setNegativeButton(R.string.cancel, null)
+-            .setPositiveButton(R.string.save) { _, _ ->
+-                val text = field.text.toString().trim()
+-                if (text.isNotEmpty()) saveComment(comment.copy(text = text))
++            .setPositiveButton(ok) { _, _ ->
++                val written = field.text.toString().trim()
++                if (written.isNotEmpty()) done(written)
+             }
+             .show()
+     }
+diff --git a/app/src/main/java/com/github/libretube/fork/Outbox.kt b/app/src/main/java/com/github/libretube/fork/Outbox.kt
+index 84949b4e0..edf21e297 100644
+--- a/app/src/main/java/com/github/libretube/fork/Outbox.kt
++++ b/app/src/main/java/com/github/libretube/fork/Outbox.kt
+@@ -110,6 +110,10 @@ object Outbox {
+         return state
+     }
+ 
++    /** Keep on the phone a comment that the server already has. */
++    suspend fun add(videoId: String, comment: Comment) =
++        dao.update(videoId, null) { it.copy(comments = it.comments + comment) }
++
+     suspend fun saveSummary(videoId: String, summary: VideoSummary) =
+         dao.update(videoId, null) { it.copy(summary = summary) }
+ 
+diff --git a/app/src/main/res/layout/fork_notes_sheet.xml b/app/src/main/res/layout/fork_notes_sheet.xml
+index a3ab86cea..0b5331048 100644
+--- a/app/src/main/res/layout/fork_notes_sheet.xml
++++ b/app/src/main/res/layout/fork_notes_sheet.xml
+@@ -101,6 +101,15 @@
+                                 android:layout_width="wrap_content"
+                                 android:layout_height="wrap_content" />
+ 
++                            <com.google.android.material.chip.Chip
++                                android:id="@+id/is_public"
++                                style="@style/Widget.Material3.Chip.Filter"
++                                android:layout_width="wrap_content"
++                                android:layout_height="wrap_content"
++                                android:layout_marginStart="8dp"
++                                android:text="@string/fork_public"
++                                android:visibility="gone" />
++
+                             <Space
+                                 android:layout_width="0dp"
+                                 android:layout_height="0dp"
+@@ -114,6 +123,15 @@
+                                 android:text="@string/fork_send" />
+                         </LinearLayout>
+ 
++                        <TextView
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:accessibilityHeading="true"
++                            android:paddingTop="12dp"
++                            android:text="@string/fork_server_comments"
++                            android:textColor="?attr/colorPrimary"
++                            android:textStyle="bold" />
++
+                         <TextView
+                             android:id="@+id/comments_empty"
+                             android:layout_width="match_parent"
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index e4861f39c..c22107318 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -68,4 +68,11 @@
+     <string name="fork_reviews_search">Mot ou #tag</string>
+     <string name="fork_reviews_empty">Aucune vidéo notée ou commentée.</string>
+     <string name="fork_reviews_cached">Dernière liste vue.</string>
++    <string name="fork_server_comments">Commentaires du serveur (hors YouTube)</string>
++    <string name="fork_you">Toi</string>
++    <string name="fork_private">Privé</string>
++    <string name="fork_public">Public</string>
++    <string name="fork_reply">Répondre</string>
++    <string name="fork_reply_private">Réponse privée</string>
++    <string name="fork_reply_public">Réponse publique</string>
+ </resources>
+diff --git a/app/src/main/res/values/fork_dimens.xml b/app/src/main/res/values/fork_dimens.xml
+index 4cb1e75ac..5ff042ced 100644
+--- a/app/src/main/res/values/fork_dimens.xml
++++ b/app/src/main/res/values/fork_dimens.xml
+@@ -2,4 +2,5 @@
+ <resources>
+     <dimen name="fork_dialog_margin">20dp</dimen>
+     <dimen name="fork_text_padding">6dp</dimen>
++    <dimen name="fork_reply_indent">32dp</dimen>
+ </resources>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index 77bfa75dd..b1739a3ce 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -68,4 +68,11 @@
+     <string name="fork_reviews_search">Word or #tag</string>
+     <string name="fork_reviews_empty">No rated or commented video.</string>
+     <string name="fork_reviews_cached">Last list seen.</string>
++    <string name="fork_server_comments">Server comments (not YouTube)</string>
++    <string name="fork_you">You</string>
++    <string name="fork_private">Private</string>
++    <string name="fork_public">Public</string>
++    <string name="fork_reply">Reply</string>
++    <string name="fork_reply_private">Private reply</string>
++    <string name="fork_reply_public">Public reply</string>
+ </resources>
+-- 
+2.47.3
+

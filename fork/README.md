@@ -19,6 +19,7 @@ Ce fork suit [LibreTube](https://github.com/libre-tube/LibreTube) : la dernière
 | `0013` | Playlists et groupes d'abonnements synchronisés avec le serveur | oui, 1.4 |
 | `0014` | Reprendre une vidéo commencée sur le site | oui, 1.8 |
 | `0015` | « Mon avis et commentaires » et « Transcript et résumé » ouverts séparément | oui |
+| `0016` | Commentaires du serveur en fils, privés ou publics, avec réponses | oui, 1.10 |
 
 Le serveur est un projet à part, `thomasdelorge/libretube-server`. Son README contient la table de compatibilité avec les versions de l'app.
 
