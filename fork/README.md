@@ -42,3 +42,9 @@ git format-patch --zero-commit -N vX.Y -o /tmp/patches
 ```
 
 Remplacer ensuite les fichiers de `fork/` en gardant leurs noms, puis vérifier avec `./gradlew assembleDebug`.
+
+## 🧪 Essayer sur le T490
+
+- Compiler avec le JDK de mise, pas celui du système (sans `javac`) : `JAVA_HOME=~/.local/share/mise/installs/java/temurin-21…`, et `sdk.dir=$HOME/android-sdk` dans `local.properties`.
+- Le compte n'a pas accès à KVM : lancer l'émulateur dans Docker (image `emu-run`), avec `--device /dev/kvm --group-add $(getent group kvm | cut -d: -f3) --network host`.
+- `adb reverse tcp:8765 tcp:8765` pour joindre un serveur local.
