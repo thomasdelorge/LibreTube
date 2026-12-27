@@ -1,0 +1,1179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Sun, 27 Dec 2026 09:40:45 +0100
+Subject: [PATCH] feat: emoji under the video and comments like YouTube
+
+A row of emojis under the video, private unless the lock is opened: a public one
+that is liked recommends the video to the instance, and it is the only way to.
+The instance comments show an initial, the replies folded under their count and
+the field fixed at the bottom.
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../java/com/github/libretube/fork/Backend.kt |  24 +-
+ .../com/github/libretube/fork/InstanceCard.kt |   5 +-
+ .../com/github/libretube/fork/NotesSheet.kt   | 248 +++++++-----------
+ .../com/github/libretube/fork/RatingRow.kt    | 164 ++++++++++++
+ .../github/libretube/fork/ReviewsFragment.kt  |  13 +-
+ .../libretube/ui/fragments/PlayerFragment.kt  |   3 +-
+ .../main/res/layout-land/fragment_player.xml  |   7 +
+ app/src/main/res/layout/fork_comment_row.xml  |  83 ++++++
+ app/src/main/res/layout/fork_notes_sheet.xml  | 175 ++++++------
+ app/src/main/res/layout/fork_rating_row.xml   |  33 +++
+ app/src/main/res/layout/fragment_player.xml   |   7 +
+ app/src/main/res/values-fr/fork_strings.xml   |  23 +-
+ app/src/main/res/values/fork_strings.xml      |  23 +-
+ 13 files changed, 503 insertions(+), 305 deletions(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/RatingRow.kt
+ create mode 100644 app/src/main/res/layout/fork_comment_row.xml
+ create mode 100644 app/src/main/res/layout/fork_rating_row.xml
+
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index 00ef954a3..de6842864 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -94,25 +94,12 @@ data class SharedVideo(
+     val video_id: String,
+     val title: String? = null,
+     val channel: String? = null,
+-    // for a recommendation
+-    val author: String? = null,
+-    val text: String = "",
+-    // for a video that others liked
+     val reactions: List<Reaction> = emptyList()
+ )
+ 
++/** The videos that others liked with a public emoji. */
+ @Serializable
+-data class Member(val id: Long, val name: String)
+-
+-@Serializable
+-data class Recommendations(
+-    val received: List<SharedVideo> = emptyList(),
+-    val liked: List<SharedVideo> = emptyList(),
+-    val members: List<Member> = emptyList()
+-)
+-
+-@Serializable
+-data class RecommendationUpload(val to: Long, val text: String)
++data class Recommendations(val liked: List<SharedVideo> = emptyList())
+ 
+ val RATING_EMOJIS = listOf("😡", "😕", "😐", "🙂", "🤩")
+ 
+@@ -232,13 +219,6 @@ interface BackendApi {
+     @GET("api/recommendations")
+     suspend fun getRecommendations(): Recommendations
+ 
+-    @PUT("api/videos/{id}/recommendations/{recommendation}")
+-    suspend fun putRecommendation(
+-        @Path("id") videoId: String,
+-        @Path("recommendation") recommendationId: String,
+-        @Body recommendation: RecommendationUpload
+-    )
+-
+     @PUT
+     suspend fun put(@Url path: String, @Body body: RequestBody)
+ 
+diff --git a/app/src/main/java/com/github/libretube/fork/InstanceCard.kt b/app/src/main/java/com/github/libretube/fork/InstanceCard.kt
+index 8f35c373c..8b59dc7cf 100644
+--- a/app/src/main/java/com/github/libretube/fork/InstanceCard.kt
++++ b/app/src/main/java/com/github/libretube/fork/InstanceCard.kt
+@@ -5,15 +5,14 @@ import com.github.libretube.R
+ import kotlinx.coroutines.CancellationException
+ 
+ /**
+- * What the card under the video says: my emoji, and how many comments the instance has. First with
++ * What the card under the video says: how many comments the instance has. First with
+  * what the phone knows, then with the server. A failure is explained by the sheet, not here.
+  */
+ suspend fun instanceLabel(context: Context, videoId: String, show: (String) -> Unit) {
+     fun label(state: VideoState?, posts: Int) {
+-        val emoji = state?.rating?.let { RATING_EMOJIS.getOrNull(it - 1) }
+         val count = (state?.comments?.size ?: 0) + posts
+         val title = context.getString(R.string.fork_instance_comments)
+-        show(listOfNotNull(emoji, title, "· $count".takeIf { count > 0 }).joinToString(" "))
++        show(if (count > 0) "$title · $count" else title)
+     }
+     label(Outbox.cached(videoId), 0)
+     try {
+diff --git a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+index 7b3bba734..81df9d0d6 100644
+--- a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
++++ b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+@@ -1,12 +1,12 @@
+ package com.github.libretube.fork
+ 
+-import android.graphics.Color
++import android.content.res.ColorStateList
++import android.graphics.Rect
+ import android.os.Bundle
+ import android.text.format.DateUtils
+ import android.view.View
+ import android.view.ViewGroup
+ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+-import android.view.WindowManager
+ import android.widget.FrameLayout
+ import android.widget.LinearLayout
+ import android.widget.TextView
+@@ -18,9 +18,9 @@ import androidx.core.os.bundleOf
+ import androidx.core.text.bold
+ import androidx.core.text.buildSpannedString
+ import androidx.core.view.ViewCompat
+-import androidx.core.view.children
+ import androidx.core.view.isInvisible
+ import androidx.core.view.isVisible
++import androidx.core.view.updatePadding
+ import androidx.core.widget.doAfterTextChanged
+ import androidx.fragment.app.activityViewModels
+ import androidx.fragment.app.setFragmentResult
+@@ -29,8 +29,8 @@ import com.github.libretube.R
+ import com.github.libretube.api.JsonHelper
+ import com.github.libretube.api.obj.StreamItem
+ import com.github.libretube.constants.IntentData
++import com.github.libretube.databinding.ForkCommentRowBinding
+ import com.github.libretube.databinding.ForkNotesSheetBinding
+-import com.github.libretube.databinding.ForkRatingItemBinding
+ import com.github.libretube.databinding.ForkTimedRowBinding
+ import com.github.libretube.extensions.parcelable
+ import com.github.libretube.extensions.toID
+@@ -42,7 +42,6 @@ import com.google.android.material.R.style.TextAppearance_Material3_BodyLarge
+ import com.google.android.material.R.style.TextAppearance_Material3_BodyMedium
+ import com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
+ import com.google.android.material.button.MaterialButton
+-import com.google.android.material.card.MaterialCardView
+ import com.google.android.material.color.MaterialColors
+ import com.google.android.material.dialog.MaterialAlertDialogBuilder
+ import com.google.android.material.textfield.TextInputEditText
+@@ -88,8 +87,8 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     // null while the server can't be reached, or is older than 1.10
+     private var threads: List<CommentThread>? = null
+ 
+-    // null while the server can't be reached, or doesn't share ratings
+-    private var reaction: VideoReaction? = null
++    // the threads whose replies are unfolded
++    private val openThreads = mutableSetOf<String>()
+ 
+     // kept until it is sent, so that a second try doesn't post twice
+     private var postId = UUID.randomUUID().toString()
+@@ -105,18 +104,29 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         _binding = ForkNotesSheetBinding.bind(view)
+         super.onViewCreated(view, savedInstanceState)
+ 
+-        // keep the field above the keyboard
+-        @Suppress("DEPRECATION")
+-        dialog?.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
++        // keep the field above the keyboard: the sheet doesn't shrink for it, so pad what it hides
++        val composer = binding.composer
++        val basePadding = composer.paddingBottom
++        composer.viewTreeObserver.addOnGlobalLayoutListener {
++            val visible = Rect().also(composer::getWindowVisibleDisplayFrame)
++            val location = IntArray(2).also(composer::getLocationOnScreen)
++            val hidden = (location[1] + composer.height - visible.bottom).coerceAtLeast(0)
++            val padding = basePadding + hidden
++            if (composer.paddingBottom != padding) composer.updatePadding(bottom = padding)
++        }
+ 
+         // the next video can start while the sheet is open
+         binding.title.text = video.title
+         val showsSummary = requireArguments().getBoolean(SUMMARY_ARG)
+         binding.commentsPage.isVisible = !showsSummary
++        binding.composer.isVisible = !showsSummary
++        binding.header.isVisible = !showsSummary
++        // the emoji is under the video, except when the sheet asks for it at the end
++        if (requireArguments().getBoolean(RATE_ARG)) {
++            binding.ratingRow.show(video)
++        }
+         binding.summaryPage.isVisible = showsSummary
+ 
+-        setupRating()
+-        setupSharing()
+         setupComposer()
+         setupSummary()
+         load()
+@@ -131,7 +141,6 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+                 try {
+                     Outbox.refresh(videoId)?.let { state = it }
+                     loadThreads()
+-                    loadReaction()
+                 } catch (e: IOException) {
+                     if (e is BackendNotConfigured) throw e
+                     showMessage(getString(R.string.fork_offline))
+@@ -154,64 +163,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         }
+     }
+ 
+-    private suspend fun loadReaction() {
+-        try {
+-            reaction = Backend.api.getReaction(videoId)
+-        } catch (e: HttpException) {
+-            if (e.code() != 404) throw e // an older server shares no rating
+-        }
+-    }
+-
+-    private fun setupSharing() {
+-        binding.ratingPublic.setOnClickListener {
+-            val public = binding.ratingPublic.isChecked
+-            request {
+-                try {
+-                    Backend.api.putReaction(videoId, ReactionUpload(public))
+-                    reaction = reaction?.copy(public = public)
+-                } finally {
+-                    if (_binding != null) showRating()
+-                }
+-            }
+-        }
+-        binding.recommend.setOnClickListener {
+-            request {
+-                val members = Backend.api.getRecommendations().members
+-                if (members.isEmpty()) showMessage(getString(R.string.fork_no_member))
+-                else chooseMember(members)
+-            }
+-        }
+-    }
+-
+-    private fun chooseMember(members: List<Member>) {
+-        val names = listOf(getString(R.string.fork_everyone)) + members.map { it.name }
+-        MaterialAlertDialogBuilder(requireContext())
+-            .setTitle(R.string.fork_recommend_to)
+-            .setItems(names.toTypedArray()) { _, index ->
+-                // 0 is everyone
+-                recommend(if (index == 0) 0 else members[index - 1].id)
+-            }
+-            .setNegativeButton(R.string.cancel, null)
+-            .show()
+-    }
+-
+-    private fun recommend(to: Long, id: String = UUID.randomUUID().toString(), draft: String = "") {
+-        askText(R.string.fork_recommend_text, draft, R.string.fork_send, allowEmpty = true) { text ->
+-            request {
+-                var isSent = false
+-                try {
+-                    Backend.api.putRecommendation(videoId, id, RecommendationUpload(to, text))
+-                    isSent = true
+-                    showMessage(getString(R.string.fork_recommended_sent))
+-                } finally {
+-                    if (!isSent && _binding != null) recommend(to, id, text)
+-                }
+-            }
+-        }
+-    }
+-
+     private fun showState() {
+-        showRating()
+         showComments()
+         showSummary()
+     }
+@@ -254,47 +206,10 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+                 state = Outbox.save(videoId, "api/videos/$videoId/$path", body, change)
+             }
+             ensureActive()
+-            showRating()
+             showComments()
+         }
+     }
+ 
+-    private fun setupRating() {
+-        for ((index, emoji) in RATING_EMOJIS.withIndex()) {
+-            val item = ForkRatingItemBinding.inflate(layoutInflater, binding.rating, true)
+-            item.emoji.text = emoji
+-            item.label.setText(RATING_LABELS[index])
+-            item.root.contentDescription =
+-                getString(R.string.fork_rating_description, getString(RATING_LABELS[index]), index + 1)
+-            item.root.setOnClickListener {
+-                // the same one again removes it
+-                val rating = (index + 1).takeIf { it != state.rating }
+-                // the server forgets the public one with the rating
+-                if (rating == null) reaction = reaction?.copy(public = false)
+-                val body = RatingUpload(video.title, video.uploaderName, video.duration, rating)
+-                save("rating", JsonHelper.json.encodeToString(body)) { it.copy(rating = rating) }
+-            }
+-        }
+-    }
+-
+-    private fun showRating() {
+-        val selectedColor = MaterialColors.getColor(
+-            binding.rating, com.google.android.material.R.attr.colorSecondaryContainer
+-        )
+-        binding.rating.children.forEachIndexed { index, item ->
+-            val isSelected = state.rating == index + 1
+-            (item as MaterialCardView).isChecked = isSelected
+-            item.setCardBackgroundColor(if (isSelected) selectedColor else Color.TRANSPARENT)
+-            item.alpha = if (isSelected || state.rating == null) 1f else 0.5f
+-        }
+-        val shared = reaction
+-        binding.ratingPublic.isVisible = shared != null && state.rating != null
+-        binding.ratingPublic.isChecked = shared?.public == true
+-        binding.recommend.isVisible = shared != null
+-        binding.otherRatings.isVisible = !shared?.others.isNullOrEmpty()
+-        binding.otherRatings.text = shared?.others?.describe()
+-    }
+-
+     private fun setupComposer() {
+         // a comment written after the end is about the whole video
+         binding.withMoment.isVisible = host != null
+@@ -368,6 +283,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     private fun reply(thread: CommentThread, id: String = UUID.randomUUID().toString(), draft: String = "") {
+         val title = if (thread.public) R.string.fork_reply_public else R.string.fork_reply_private
+         askText(title, draft, R.string.fork_send) { text ->
++            openThreads += thread.id
+             send(id, message(text, thread.public, thread.id, null)) { isSent ->
+                 if (!isSent) reply(thread, id, text)
+             }
+@@ -398,61 +314,98 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         binding.isPublic.isVisible = threads != null
+         val local = state.comments.associateBy { it.id }
+         val shown = mutableSetOf<String>()
++        var count = 0
+         val blocks = threads.orEmpty().mapNotNull { thread ->
+             // a private comment is read from the phone, where it may be newer than on the server
+-            val own = local[thread.id]
++            val own = local[thread.id].takeIf { !thread.public }
+             if (!thread.public && own == null) return@mapNotNull null
+             val block = newBlock()
+-            if (own != null && !thread.public) {
++            val root = if (own != null) {
+                 shown += own.id
+-                addComment(block, own, header(null, true, false, own.created_at))
++                addOwn(block, own)
+             } else {
+-                val header = header(thread.author, thread.mine, true, thread.created_at)
+-                addTimedRow(block, thread.position_s, withHeader(header, thread.text))
++                addRow(block, thread.author, thread.mine, true, thread.created_at, thread.text, thread.position_s)
+             }
+-            for (reply in thread.replies) {
+-                val ownReply = local[reply.id]
+-                val row = if (thread.public) {
+-                    val header = header(reply.author, reply.mine, true, reply.created_at)
+-                    addTimedRow(block, null, withHeader(header, reply.text))
+-                } else if (ownReply != null) {
+-                    shown += ownReply.id
+-                    addComment(block, ownReply, header(null, true, false, ownReply.created_at))
+-                } else continue
+-                row.root.setPaddingRelative(resources.getDimensionPixelSize(R.dimen.fork_reply_indent), 0, 0, 0)
++            root.reply.isVisible = true
++            root.reply.setOnClickListener { reply(thread) }
++
++            val replies = thread.replies.mapNotNull { reply ->
++                if (thread.public) reply to null else local[reply.id]?.let { reply to it }
++            }
++            shown += replies.mapNotNull { it.second?.id }
++            count += 1 + replies.size
++            if (replies.isNotEmpty()) {
++                val isOpen = thread.id in openThreads
++                val toggle = MaterialButton(
++                    requireContext(), null, android.R.attr.borderlessButtonStyle
++                )
++                toggle.isAllCaps = false
++                toggle.setTextColor(
++                    MaterialColors.getColor(block, androidx.appcompat.R.attr.colorPrimary)
++                )
++                toggle.text =
++                    if (isOpen) getString(R.string.fork_hide_replies)
++                    else resources.getQuantityString(R.plurals.fork_replies, replies.size, replies.size)
++                toggle.setOnClickListener {
++                    if (!openThreads.add(thread.id)) openThreads.remove(thread.id)
++                    showComments()
++                }
++                val indent = resources.getDimensionPixelSize(R.dimen.fork_reply_indent)
++                block.addView(toggle, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
++                    marginStart = indent
++                })
++                if (isOpen) for ((reply, ownReply) in replies) {
++                    val row = if (ownReply != null) addOwn(block, ownReply)
++                    else addRow(block, reply.author, reply.mine, true, reply.created_at, reply.text, null)
++                    row.root.setPaddingRelative(indent, row.root.paddingTop, 0, 0)
++                }
+             }
+-            val button = MaterialButton(
+-                requireContext(), null, android.R.attr.borderlessButtonStyle
+-            )
+-            button.setText(R.string.fork_reply)
+-            button.setOnClickListener { reply(thread) }
+-            block.addView(button, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+             block
+         }
+         // not known as a thread yet: just written, or the server has no threads
+         val others = state.comments.filter { it.id !in shown }.map { comment ->
+-            newBlock().also { addComment(it, comment, header(null, true, false, comment.created_at)) }
++            newBlock().also { addOwn(it, comment) }
+         }
++        count += others.size
+         binding.comments.removeAllViews()
+         (others + blocks).forEach(binding.comments::addView)
+-        binding.commentsEmpty.isVisible = others.isEmpty() && blocks.isEmpty()
++        binding.commentsEmpty.isVisible = count == 0
++        val title = getString(R.string.fork_instance_comments)
++        binding.header.text = if (count > 0) "$title · $count" else title
+     }
+ 
+     private fun newBlock() = LinearLayout(requireContext()).apply { orientation = LinearLayout.VERTICAL }
+ 
+-    private fun header(author: String?, mine: Boolean, public: Boolean, createdAt: Long): String {
++    /** A comment as YouTube shows them: initial, name and age, text, then what can be done. */
++    private fun addRow(
++        parent: ViewGroup,
++        author: String?,
++        mine: Boolean,
++        public: Boolean,
++        createdAt: Long,
++        text: String,
++        positionS: Long?
++    ): ForkCommentRowBinding {
++        val row = ForkCommentRowBinding.inflate(layoutInflater, parent, true)
+         val name = if (mine) getString(R.string.fork_you) else author.orEmpty()
+-        val audience = getString(if (public) R.string.fork_public else R.string.fork_private)
+-        return "$name · $audience · ${DateUtils.getRelativeTimeSpanString(createdAt)}"
+-    }
+-
+-    private fun withHeader(header: String, text: String) = buildSpannedString {
+-        bold { appendLine(header) }
+-        append(text)
++        row.avatar.text = name.take(1).uppercase()
++        row.avatar.backgroundTintList = ColorStateList.valueOf(
++            MaterialColors.getColor(row.root, com.google.android.material.R.attr.colorSecondaryContainer)
++        )
++        val meta = "$name · ${DateUtils.getRelativeTimeSpanString(createdAt)}"
++        row.meta.text = if (public) meta else "$meta · 🔒"
++        if (!public) row.meta.contentDescription = "$meta · ${getString(R.string.fork_private)}"
++        row.text.text = text
++        row.time.isVisible = positionS != null
++        if (positionS != null) {
++            row.time.text = DateUtils.formatElapsedTime(positionS)
++            row.time.setOnClickListener { playAt(positionS) }
++        }
++        return row
+     }
+ 
+-    private fun addComment(parent: ViewGroup, comment: Comment, header: String): ForkTimedRowBinding {
+-        val row = addTimedRow(parent, comment.position_s, withHeader(header, comment.text))
++    private fun addOwn(parent: ViewGroup, comment: Comment): ForkCommentRowBinding {
++        val row = addRow(parent, null, true, false, comment.created_at, comment.text, comment.position_s)
+         row.waiting.isVisible = pendingPaths.any { it.endsWith(comment.path) }
+         row.menu.isVisible = true
+         row.menu.setOnClickListener { showMenu(it, comment) }
+@@ -474,7 +427,6 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         @StringRes title: Int,
+         text: String,
+         @StringRes ok: Int,
+-        allowEmpty: Boolean = false,
+         done: (String) -> Unit
+     ) {
+         val field = TextInputEditText(requireContext())
+@@ -492,7 +444,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+             .setNegativeButton(R.string.cancel, null)
+             .setPositiveButton(ok) { _, _ ->
+                 val written = field.text.toString().trim()
+-                if (allowEmpty || written.isNotEmpty()) done(written)
++                if (written.isNotEmpty()) done(written)
+             }
+             .show()
+     }
+@@ -646,18 +598,12 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+ 
+     companion object {
+         const val CLOSED = "fork_notes_closed"
+-        private val RATING_LABELS = listOf(
+-            R.string.fork_rating_1,
+-            R.string.fork_rating_2,
+-            R.string.fork_rating_3,
+-            R.string.fork_rating_4,
+-            R.string.fork_rating_5
+-        )
+         private const val DRAFT = "draft_"
+         private const val SUMMARY_ARG = "summary"
++        private const val RATE_ARG = "rate"
+ 
+-        fun of(video: StreamItem, summary: Boolean = false) = NotesSheet().apply {
+-            arguments = bundleOf(IntentData.streamItem to video, SUMMARY_ARG to summary)
++        fun of(video: StreamItem, summary: Boolean = false, rate: Boolean = false) = NotesSheet().apply {
++            arguments = bundleOf(IntentData.streamItem to video, SUMMARY_ARG to summary, RATE_ARG to rate)
+         }
+     }
+ }
+diff --git a/app/src/main/java/com/github/libretube/fork/RatingRow.kt b/app/src/main/java/com/github/libretube/fork/RatingRow.kt
+new file mode 100644
+index 000000000..4b2ae4832
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/RatingRow.kt
+@@ -0,0 +1,164 @@
++package com.github.libretube.fork
++
++import android.content.Context
++import android.graphics.Color
++import android.util.AttributeSet
++import android.view.LayoutInflater
++import android.widget.LinearLayout
++import android.widget.Toast
++import androidx.core.view.children
++import androidx.core.view.isInvisible
++import androidx.core.view.isVisible
++import androidx.lifecycle.findViewTreeLifecycleOwner
++import androidx.lifecycle.lifecycleScope
++import com.github.libretube.R
++import com.github.libretube.api.JsonHelper
++import com.github.libretube.api.obj.StreamItem
++import com.github.libretube.databinding.ForkRatingItemBinding
++import com.github.libretube.databinding.ForkRatingRowBinding
++import com.github.libretube.extensions.toID
++import com.google.android.material.card.MaterialCardView
++import com.google.android.material.color.MaterialColors
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++
++/**
++ * My emoji for a video, private unless the lock is opened. A public one that is liked recommends the
++ * video to the instance. The emojis that others made public are written under.
++ */
++class RatingRow(context: Context, attrs: AttributeSet?) : LinearLayout(context, attrs) {
++    private val binding = ForkRatingRowBinding.inflate(LayoutInflater.from(context), this)
++    private var video: StreamItem? = null
++    private var state = VideoState()
++
++    // null while the server can't be reached, or doesn't share ratings
++    private var reaction: VideoReaction? = null
++    private var loading: Job? = null
++
++    private val scope get() = findViewTreeLifecycleOwner()?.lifecycleScope
++
++    init {
++        orientation = VERTICAL
++        for ((index, emoji) in RATING_EMOJIS.withIndex()) {
++            val item = ForkRatingItemBinding.inflate(LayoutInflater.from(context), binding.rating, true)
++            item.emoji.text = emoji
++            item.label.setText(LABELS[index])
++            item.root.contentDescription =
++                context.getString(R.string.fork_rating_description, context.getString(LABELS[index]), index + 1)
++            item.root.setOnClickListener { rate(index + 1) }
++        }
++        binding.lock.setOnClickListener { togglePublic() }
++        render()
++    }
++
++    fun show(video: StreamItem) {
++        if (this.video?.url != video.url) {
++            state = VideoState()
++            reaction = null
++        }
++        this.video = video
++        isVisible = Backend.isConfigured
++        if (!Backend.isConfigured) return
++        render()
++        val id = video.url!!.toID()
++        loading?.cancel()
++        loading = scope?.launch {
++            Outbox.cached(id)?.let { state = it }
++            render()
++            try {
++                Outbox.refresh(id)?.let { state = it }
++                reaction = Backend.api.getReaction(id)
++            } catch (e: CancellationException) {
++                throw e
++            } catch (_: Exception) {
++                // offline: the emoji is still saved on the phone
++            }
++            render()
++        }
++    }
++
++    private fun rate(tapped: Int) {
++        val video = video ?: return
++        val id = video.url!!.toID()
++        // the same one again removes it
++        val rating = tapped.takeIf { it != state.rating }
++        // the server forgets the public one with the rating
++        if (rating == null) reaction = reaction?.copy(public = false)
++        state = state.copy(rating = rating)
++        render()
++        val body = RatingUpload(video.title, video.uploaderName, video.duration, rating)
++        scope?.launch {
++            withContext(NonCancellable) {
++                Outbox.save(id, "api/videos/$id/rating", JsonHelper.json.encodeToString(body)) {
++                    it.copy(rating = rating)
++                }
++            }
++            // a load started before the tap would have put the old emoji back
++            if (this@RatingRow.video === video) show(video)
++        }
++    }
++
++    private fun togglePublic() {
++        val shown = video ?: return
++        val id = shown.url!!.toID()
++        val public = reaction?.public != true
++        binding.lock.isEnabled = false
++        scope?.launch {
++            try {
++                Outbox.flush() // the server needs the emoji before it can show it
++                Backend.api.putReaction(id, ReactionUpload(public))
++                if (video === shown) reaction = reaction?.copy(public = public)
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                val message = withContext(Dispatchers.IO) { e.backendMessage(context) }
++                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
++            } finally {
++                binding.lock.isEnabled = true
++                render()
++            }
++        }
++    }
++
++    private fun render() {
++        val selectedColor = MaterialColors.getColor(
++            binding.rating, com.google.android.material.R.attr.colorSecondaryContainer
++        )
++        binding.rating.children.forEachIndexed { index, item ->
++            val isSelected = state.rating == index + 1
++            (item as MaterialCardView).isChecked = isSelected
++            item.setCardBackgroundColor(if (isSelected) selectedColor else Color.TRANSPARENT)
++            item.alpha = if (isSelected || state.rating == null) 1f else 0.5f
++        }
++        val rating = state.rating
++        val public = reaction?.public == true
++        // kept in place so that the emojis don't move under the finger
++        binding.lock.isInvisible = rating == null || reaction == null
++        binding.lock.setIconResource(if (public) R.drawable.ic_unlocked else R.drawable.ic_locked)
++        binding.lock.contentDescription =
++            context.getString(if (public) R.string.fork_make_private else R.string.fork_make_public)
++        val mine = when {
++            rating == null || reaction == null -> null
++            !public -> R.string.fork_rating_private
++            rating >= 4 -> R.string.fork_rating_recommended
++            else -> R.string.fork_rating_shown
++        }?.let { context.getString(it) }
++        val lines = listOfNotNull(mine, reaction?.others?.takeIf { it.isNotEmpty() }?.describe())
++        binding.status.text = lines.joinToString("\n")
++        binding.status.isVisible = lines.isNotEmpty()
++    }
++
++    private companion object {
++        val LABELS = listOf(
++            R.string.fork_rating_1,
++            R.string.fork_rating_2,
++            R.string.fork_rating_3,
++            R.string.fork_rating_4,
++            R.string.fork_rating_5
++        )
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/ReviewsFragment.kt b/app/src/main/java/com/github/libretube/fork/ReviewsFragment.kt
+index 78629df21..70fd1a5db 100644
+--- a/app/src/main/java/com/github/libretube/fork/ReviewsFragment.kt
++++ b/app/src/main/java/com/github/libretube/fork/ReviewsFragment.kt
+@@ -87,7 +87,7 @@ class ReviewsFragment : Fragment(R.layout.fork_reviews) {
+     }
+ 
+     /**
+-     * What the other members recommend or liked, shown like the reviews.
++     * What the other members liked, shown like the reviews.
+      */
+     private fun loadShared() {
+         job?.cancel()
+@@ -96,17 +96,10 @@ class ReviewsFragment : Fragment(R.layout.fork_reviews) {
+         job = viewLifecycleOwner.lifecycleScope.launch {
+             try {
+                 val found = withContext(Dispatchers.IO) { Backend.api.getRecommendations() }
+-                val received = found.received.map {
+-                    it.toReview(
+-                        listOf(getString(R.string.fork_recommended_by, it.author), it.text)
+-                            .filter(String::isNotEmpty).joinToString("\n")
+-                    )
+-                }
+-                val liked = found.liked.map {
++                adapter.items.clear()
++                adapter.items += found.liked.map {
+                     it.toReview(getString(R.string.fork_liked_by, it.reactions.describe()))
+                 }
+-                adapter.items.clear()
+-                adapter.items += received + liked
+                 showMessage(getString(R.string.fork_recommendations_empty).takeIf { adapter.items.isEmpty() })
+             } catch (e: CancellationException) {
+                 throw e
+diff --git a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+index e34f87ae2..39d1c0ca9 100644
+--- a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
++++ b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+@@ -604,7 +604,7 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+             val ask = withContext(Dispatchers.IO) { shouldAskReview(id) }
+             if (!ask || !isResumed || childFragmentManager.fragments.any { it is NotesSheet }) return@launch
+             updateMaxSheetHeight()
+-            NotesSheet.of(video).show(childFragmentManager)
++            NotesSheet.of(video, rate = true).show(childFragmentManager)
+         }
+     }
+ 
+@@ -1168,6 +1168,7 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+     private fun showInstanceComments() {
+         if (!::streams.isInitialized) return
+         val id = videoId
++        binding.ratingRow.show(streams.toStreamItem(id))
+         instanceComments?.cancel()
+         instanceComments = viewLifecycleOwner.lifecycleScope.launch {
+             instanceLabel(requireContext(), id) { binding.instanceToggle.text = it }
+diff --git a/app/src/main/res/layout-land/fragment_player.xml b/app/src/main/res/layout-land/fragment_player.xml
+index 5ad8c27d6..7db941ca9 100644
+--- a/app/src/main/res/layout-land/fragment_player.xml
++++ b/app/src/main/res/layout-land/fragment_player.xml
+@@ -30,6 +30,13 @@
+                 android:layout_height="wrap_content"
+                 android:animateLayoutChanges="true" />
+ 
++            <com.github.libretube.fork.RatingRow
++                android:id="@+id/rating_row"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:paddingHorizontal="12dp"
++                android:visibility="gone" />
++
+             <HorizontalScrollView
+                 android:layout_width="match_parent"
+                 android:layout_height="wrap_content"
+diff --git a/app/src/main/res/layout/fork_comment_row.xml b/app/src/main/res/layout/fork_comment_row.xml
+new file mode 100644
+index 000000000..8d1bf6be1
+--- /dev/null
++++ b/app/src/main/res/layout/fork_comment_row.xml
+@@ -0,0 +1,83 @@
++<?xml version="1.0" encoding="utf-8"?>
++<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:app="http://schemas.android.com/apk/res-auto"
++    android:layout_width="match_parent"
++    android:layout_height="wrap_content"
++    android:orientation="horizontal"
++    android:paddingTop="12dp">
++
++    <TextView
++        android:id="@+id/avatar"
++        android:layout_width="32dp"
++        android:layout_height="32dp"
++        android:background="@drawable/circle"
++        android:gravity="center"
++        android:importantForAccessibility="no"
++        android:textColor="?attr/colorOnSecondaryContainer"
++        android:textStyle="bold" />
++
++    <LinearLayout
++        android:layout_width="0dp"
++        android:layout_height="wrap_content"
++        android:layout_weight="1"
++        android:orientation="vertical"
++        android:paddingStart="12dp">
++
++        <TextView
++            android:id="@+id/meta"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:textColor="?attr/colorOnSurfaceVariant"
++            android:textSize="12sp" />
++
++        <TextView
++            android:id="@+id/text"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:textColor="?attr/colorOnSurface"
++            android:textIsSelectable="true" />
++
++        <TextView
++            android:id="@+id/waiting"
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:text="@string/fork_waiting"
++            android:textColor="?attr/colorOnSurfaceVariant"
++            android:textSize="12sp"
++            android:visibility="gone" />
++
++        <LinearLayout
++            android:layout_width="match_parent"
++            android:layout_height="wrap_content"
++            android:orientation="horizontal">
++
++            <com.google.android.material.button.MaterialButton
++                android:id="@+id/time"
++                style="@style/Widget.Material3.Button.TextButton"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:minWidth="0dp"
++                android:paddingHorizontal="8dp"
++                android:visibility="gone" />
++
++            <com.google.android.material.button.MaterialButton
++                android:id="@+id/reply"
++                style="@style/Widget.Material3.Button.TextButton"
++                android:layout_width="wrap_content"
++                android:layout_height="wrap_content"
++                android:minWidth="0dp"
++                android:paddingHorizontal="8dp"
++                android:text="@string/fork_reply"
++                android:visibility="gone" />
++        </LinearLayout>
++    </LinearLayout>
++
++    <com.google.android.material.button.MaterialButton
++        android:id="@+id/menu"
++        style="@style/Widget.Material3.Button.IconButton"
++        android:layout_width="48dp"
++        android:layout_height="48dp"
++        android:contentDescription="@string/fork_comment_menu"
++        android:visibility="gone"
++        app:icon="@drawable/ic_three_dots" />
++</LinearLayout>
+diff --git a/app/src/main/res/layout/fork_notes_sheet.xml b/app/src/main/res/layout/fork_notes_sheet.xml
+index 3f634720d..73acd1cd4 100644
+--- a/app/src/main/res/layout/fork_notes_sheet.xml
++++ b/app/src/main/res/layout/fork_notes_sheet.xml
+@@ -20,6 +20,16 @@
+                 android:layout_height="wrap_content"
+                 android:paddingVertical="8dp" />
+ 
++            <TextView
++                android:id="@+id/header"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:accessibilityHeading="true"
++                android:paddingHorizontal="16dp"
++                android:textColor="?attr/colorOnSurface"
++                android:textSize="18sp"
++                android:textStyle="bold" />
++
+             <TextView
+                 android:id="@+id/title"
+                 android:layout_width="match_parent"
+@@ -27,8 +37,8 @@
+                 android:ellipsize="end"
+                 android:maxLines="1"
+                 android:paddingHorizontal="16dp"
+-                android:textColor="?attr/colorOnSurface"
+-                android:textStyle="bold" />
++                android:textColor="?attr/colorOnSurfaceVariant"
++                android:textSize="12sp" />
+ 
+             <com.google.android.material.progressindicator.LinearProgressIndicator
+                 android:id="@+id/progress"
+@@ -66,101 +76,12 @@
+                         android:layout_height="wrap_content"
+                         android:orientation="vertical">
+ 
+-                        <LinearLayout
+-                            android:id="@+id/rating"
+-                            android:layout_width="match_parent"
+-                            android:layout_height="wrap_content"
+-                            android:layout_marginVertical="8dp"
+-                            android:orientation="horizontal" />
+-
+-                        <com.google.android.material.chip.ChipGroup
+-                            android:layout_width="match_parent"
+-                            android:layout_height="wrap_content">
+-
+-                            <com.google.android.material.chip.Chip
+-                                android:id="@+id/rating_public"
+-                                style="@style/Widget.Material3.Chip.Filter"
+-                                android:layout_width="wrap_content"
+-                                android:layout_height="wrap_content"
+-                                android:text="@string/fork_rating_public"
+-                                android:visibility="gone" />
+-
+-                            <com.google.android.material.chip.Chip
+-                                android:id="@+id/recommend"
+-                                style="@style/Widget.Material3.Chip.Assist"
+-                                android:layout_width="wrap_content"
+-                                android:layout_height="wrap_content"
+-                                android:text="@string/fork_recommend"
+-                                android:visibility="gone" />
+-                        </com.google.android.material.chip.ChipGroup>
+-
+-                        <TextView
+-                            android:id="@+id/other_ratings"
++                        <com.github.libretube.fork.RatingRow
++                            android:id="@+id/rating_row"
+                             android:layout_width="match_parent"
+                             android:layout_height="wrap_content"
+-                            android:paddingBottom="8dp"
+-                            android:textColor="?attr/colorOnSurfaceVariant"
+                             android:visibility="gone" />
+ 
+-                        <com.google.android.material.textfield.TextInputLayout
+-                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+-                            android:layout_width="match_parent"
+-                            android:layout_height="wrap_content"
+-                            android:hint="@string/fork_comment">
+-
+-                            <com.google.android.material.textfield.TextInputEditText
+-                                android:id="@+id/comment"
+-                                android:layout_width="match_parent"
+-                                android:layout_height="wrap_content"
+-                                android:inputType="textMultiLine|textCapSentences"
+-                                android:maxLength="10000"
+-                                android:maxLines="6" />
+-                        </com.google.android.material.textfield.TextInputLayout>
+-
+-                        <LinearLayout
+-                            android:layout_width="match_parent"
+-                            android:layout_height="wrap_content"
+-                            android:layout_marginTop="4dp"
+-                            android:gravity="center_vertical"
+-                            android:orientation="horizontal">
+-
+-                            <com.google.android.material.chip.Chip
+-                                android:id="@+id/with_moment"
+-                                style="@style/Widget.Material3.Chip.Filter"
+-                                android:layout_width="wrap_content"
+-                                android:layout_height="wrap_content" />
+-
+-                            <com.google.android.material.chip.Chip
+-                                android:id="@+id/is_public"
+-                                style="@style/Widget.Material3.Chip.Filter"
+-                                android:layout_width="wrap_content"
+-                                android:layout_height="wrap_content"
+-                                android:layout_marginStart="8dp"
+-                                android:text="@string/fork_public"
+-                                android:visibility="gone" />
+-
+-                            <Space
+-                                android:layout_width="0dp"
+-                                android:layout_height="0dp"
+-                                android:layout_weight="1" />
+-
+-                            <com.google.android.material.button.MaterialButton
+-                                android:id="@+id/send"
+-                                style="@style/Widget.Material3.Button.TonalButton"
+-                                android:layout_width="wrap_content"
+-                                android:layout_height="wrap_content"
+-                                android:text="@string/fork_send" />
+-                        </LinearLayout>
+-
+-                        <TextView
+-                            android:layout_width="match_parent"
+-                            android:layout_height="wrap_content"
+-                            android:accessibilityHeading="true"
+-                            android:paddingTop="12dp"
+-                            android:text="@string/fork_server_comments"
+-                            android:textColor="?attr/colorPrimary"
+-                            android:textStyle="bold" />
+-
+                         <TextView
+                             android:id="@+id/comments_empty"
+                             android:layout_width="match_parent"
+@@ -173,9 +94,7 @@
+                             android:id="@+id/comments"
+                             android:layout_width="match_parent"
+                             android:layout_height="wrap_content"
+-                            android:divider="?android:attr/listDivider"
+-                            android:orientation="vertical"
+-                            android:showDividers="middle" />
++                            android:orientation="vertical" />
+                     </LinearLayout>
+ 
+                     <LinearLayout
+@@ -220,6 +139,70 @@
+                     </LinearLayout>
+                 </LinearLayout>
+             </androidx.core.widget.NestedScrollView>
++
++            <LinearLayout
++                android:id="@+id/composer"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:orientation="vertical"
++                android:paddingHorizontal="16dp"
++                android:paddingBottom="8dp">
++
++                <com.google.android.material.divider.MaterialDivider
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginBottom="4dp" />
++
++                <com.google.android.material.textfield.TextInputLayout
++                    style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:hint="@string/fork_comment">
++
++                    <com.google.android.material.textfield.TextInputEditText
++                        android:id="@+id/comment"
++                        android:layout_width="match_parent"
++                        android:layout_height="wrap_content"
++                        android:inputType="textMultiLine|textCapSentences"
++                        android:maxLength="10000"
++                        android:maxLines="6" />
++                </com.google.android.material.textfield.TextInputLayout>
++
++                <LinearLayout
++                    android:layout_width="match_parent"
++                    android:layout_height="wrap_content"
++                    android:layout_marginTop="4dp"
++                    android:gravity="center_vertical"
++                    android:orientation="horizontal">
++
++                    <com.google.android.material.chip.Chip
++                        android:id="@+id/with_moment"
++                        style="@style/Widget.Material3.Chip.Filter"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content" />
++
++                    <com.google.android.material.chip.Chip
++                        android:id="@+id/is_public"
++                        style="@style/Widget.Material3.Chip.Filter"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:layout_marginStart="8dp"
++                        android:text="@string/fork_public"
++                        android:visibility="gone" />
++
++                    <Space
++                        android:layout_width="0dp"
++                        android:layout_height="0dp"
++                        android:layout_weight="1" />
++
++                    <com.google.android.material.button.MaterialButton
++                        android:id="@+id/send"
++                        style="@style/Widget.Material3.Button.TonalButton"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:text="@string/fork_send" />
++                </LinearLayout>
++            </LinearLayout>
+         </LinearLayout>
+     </FrameLayout>
+ </FrameLayout>
+diff --git a/app/src/main/res/layout/fork_rating_row.xml b/app/src/main/res/layout/fork_rating_row.xml
+new file mode 100644
+index 000000000..a553a09bc
+--- /dev/null
++++ b/app/src/main/res/layout/fork_rating_row.xml
+@@ -0,0 +1,33 @@
++<?xml version="1.0" encoding="utf-8"?>
++<merge xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:app="http://schemas.android.com/apk/res-auto">
++
++    <LinearLayout
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:gravity="center_vertical"
++        android:orientation="horizontal">
++
++        <LinearLayout
++            android:id="@+id/rating"
++            android:layout_width="0dp"
++            android:layout_height="wrap_content"
++            android:layout_weight="1"
++            android:orientation="horizontal" />
++
++        <com.google.android.material.button.MaterialButton
++            android:id="@+id/lock"
++            style="@style/Widget.Material3.Button.IconButton"
++            android:layout_width="48dp"
++            android:layout_height="48dp"
++            app:icon="@drawable/ic_locked" />
++    </LinearLayout>
++
++    <TextView
++        android:id="@+id/status"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:accessibilityLiveRegion="polite"
++        android:textColor="?attr/colorOnSurfaceVariant"
++        android:textSize="12sp" />
++</merge>
+diff --git a/app/src/main/res/layout/fragment_player.xml b/app/src/main/res/layout/fragment_player.xml
+index a07252e14..65ab8322e 100644
+--- a/app/src/main/res/layout/fragment_player.xml
++++ b/app/src/main/res/layout/fragment_player.xml
+@@ -30,6 +30,13 @@
+                 android:layout_height="wrap_content"
+                 android:animateLayoutChanges="true" />
+ 
++            <com.github.libretube.fork.RatingRow
++                android:id="@+id/rating_row"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:paddingHorizontal="12dp"
++                android:visibility="gone" />
++
+             <HorizontalScrollView
+                 android:layout_width="match_parent"
+                 android:layout_height="wrap_content"
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index 9f2940886..07b37abf7 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -67,22 +67,23 @@
+     <string name="fork_reviews_search">Mot ou #tag</string>
+     <string name="fork_reviews_empty">Aucune vidéo notée ou commentée.</string>
+     <string name="fork_reviews_cached">Dernière liste vue.</string>
+-    <string name="fork_server_comments">Commentaires de l\'instance (hors YouTube)</string>
+     <string name="fork_you">Toi</string>
+     <string name="fork_private">Privé</string>
+     <string name="fork_public">Public</string>
+     <string name="fork_reply">Répondre</string>
+     <string name="fork_reply_private">Réponse privée</string>
+     <string name="fork_reply_public">Réponse publique</string>
+-    <string name="fork_rating_public">Note publique</string>
+-    <string name="fork_recommend">Recommander</string>
+-    <string name="fork_recommend_to">Recommander à</string>
+-    <string name="fork_everyone">Tout le monde</string>
+-    <string name="fork_recommend_text">Un mot (facultatif)</string>
+-    <string name="fork_recommended_sent">Recommandation envoyée</string>
+-    <string name="fork_no_member">Il n\'y a pas encore d\'autre membre.</string>
+-    <string name="fork_recommended">Recommandées</string>
+-    <string name="fork_recommended_by">%1$s te la recommande</string>
++    <string name="fork_recommended">Aimées</string>
+     <string name="fork_liked_by">Aimée par %1$s</string>
+-    <string name="fork_recommendations_empty">Rien de recommandé pour l\'instant.</string>
++    <string name="fork_recommendations_empty">Rien d\'aimé pour l\'instant.</string>
++    <string name="fork_make_public">Rendre mon emoji public</string>
++    <string name="fork_make_private">Rendre mon emoji privé</string>
++    <string name="fork_rating_private">Emoji privé</string>
++    <string name="fork_rating_recommended">Public : recommandée à l\'instance</string>
++    <string name="fork_rating_shown">Emoji public</string>
++    <string name="fork_hide_replies">Masquer les réponses</string>
++    <plurals name="fork_replies">
++        <item quantity="one">%d réponse</item>
++        <item quantity="other">%d réponses</item>
++    </plurals>
+ </resources>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index a4b5831a7..719671eac 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -67,22 +67,23 @@
+     <string name="fork_reviews_search">Word or #tag</string>
+     <string name="fork_reviews_empty">No rated or commented video.</string>
+     <string name="fork_reviews_cached">Last list seen.</string>
+-    <string name="fork_server_comments">Instance comments (not YouTube)</string>
+     <string name="fork_you">You</string>
+     <string name="fork_private">Private</string>
+     <string name="fork_public">Public</string>
+     <string name="fork_reply">Reply</string>
+     <string name="fork_reply_private">Private reply</string>
+     <string name="fork_reply_public">Public reply</string>
+-    <string name="fork_rating_public">Public rating</string>
+-    <string name="fork_recommend">Recommend</string>
+-    <string name="fork_recommend_to">Recommend to</string>
+-    <string name="fork_everyone">Everyone</string>
+-    <string name="fork_recommend_text">A few words (optional)</string>
+-    <string name="fork_recommended_sent">Recommendation sent</string>
+-    <string name="fork_no_member">There is no other member yet.</string>
+-    <string name="fork_recommended">Recommended</string>
+-    <string name="fork_recommended_by">%1$s recommends it to you</string>
++    <string name="fork_recommended">Liked</string>
+     <string name="fork_liked_by">Liked by %1$s</string>
+-    <string name="fork_recommendations_empty">No recommendation yet.</string>
++    <string name="fork_recommendations_empty">Nothing liked yet.</string>
++    <string name="fork_make_public">Make my emoji public</string>
++    <string name="fork_make_private">Make my emoji private</string>
++    <string name="fork_rating_private">Private emoji</string>
++    <string name="fork_rating_recommended">Public: recommended to the instance</string>
++    <string name="fork_rating_shown">Public emoji</string>
++    <string name="fork_hide_replies">Hide replies</string>
++    <plurals name="fork_replies">
++        <item quantity="one">%d reply</item>
++        <item quantity="other">%d replies</item>
++    </plurals>
+ </resources>
+-- 
+2.47.3
+
