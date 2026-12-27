@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Sun, 27 Dec 2026 09:03:55 +0100
+Subject: [PATCH] feat: show the instance comments under the video, like those
+ of YouTube
+
+---
+ .../com/github/libretube/fork/InstanceCard.kt | 27 +++++++++++++++++++
+ .../com/github/libretube/fork/NotesSheet.kt   |  3 +++
+ .../libretube/ui/fragments/PlayerFragment.kt  | 22 ++++++++++++++-
+ .../ui/sheets/VideoOptionsBottomSheet.kt      |  4 ---
+ .../main/res/layout-land/fragment_player.xml  | 19 ++++++++-----
+ app/src/main/res/layout/fragment_player.xml   | 19 ++++++++-----
+ app/src/main/res/values-fr/fork_strings.xml   |  7 +++--
+ app/src/main/res/values/fork_strings.xml      |  7 +++--
+ 8 files changed, 83 insertions(+), 25 deletions(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/InstanceCard.kt
+
+diff --git a/app/src/main/java/com/github/libretube/fork/InstanceCard.kt b/app/src/main/java/com/github/libretube/fork/InstanceCard.kt
+new file mode 100644
+index 000000000..8f35c373c
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/InstanceCard.kt
+@@ -0,0 +1,27 @@
++package com.github.libretube.fork
++
++import android.content.Context
++import com.github.libretube.R
++import kotlinx.coroutines.CancellationException
++
++/**
++ * What the card under the video says: my emoji, and how many comments the instance has. First with
++ * what the phone knows, then with the server. A failure is explained by the sheet, not here.
++ */
++suspend fun instanceLabel(context: Context, videoId: String, show: (String) -> Unit) {
++    fun label(state: VideoState?, posts: Int) {
++        val emoji = state?.rating?.let { RATING_EMOJIS.getOrNull(it - 1) }
++        val count = (state?.comments?.size ?: 0) + posts
++        val title = context.getString(R.string.fork_instance_comments)
++        show(listOfNotNull(emoji, title, "· $count".takeIf { count > 0 }).joinToString(" "))
++    }
++    label(Outbox.cached(videoId), 0)
++    try {
++        val state = Outbox.refresh(videoId)
++        val posts = Backend.api.getThreads(videoId).filter { it.public }.sumOf { 1 + it.replies.size }
++        label(state, posts)
++    } catch (e: CancellationException) {
++        throw e
++    } catch (_: Exception) {
++    }
++}
+diff --git a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+index 41d4c5508..7b3bba734 100644
+--- a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
++++ b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+@@ -23,6 +23,7 @@ import androidx.core.view.isInvisible
+ import androidx.core.view.isVisible
+ import androidx.core.widget.doAfterTextChanged
+ import androidx.fragment.app.activityViewModels
++import androidx.fragment.app.setFragmentResult
+ import androidx.lifecycle.lifecycleScope
+ import com.github.libretube.R
+ import com.github.libretube.api.JsonHelper
+@@ -639,10 +640,12 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+ 
+     override fun onDestroyView() {
+         super.onDestroyView()
++        setFragmentResult(CLOSED, Bundle.EMPTY) // the card under the video counts again
+         _binding = null
+     }
+ 
+     companion object {
++        const val CLOSED = "fork_notes_closed"
+         private val RATING_LABELS = listOf(
+             R.string.fork_rating_1,
+             R.string.fork_rating_2,
+diff --git a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+index c71933b95..e34f87ae2 100644
+--- a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
++++ b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+@@ -71,6 +71,7 @@ import com.github.libretube.extensions.toID
+ import com.github.libretube.extensions.togglePlayPauseState
+ import com.github.libretube.extensions.updateIfChanged
+ import com.github.libretube.fork.NotesSheet
++import com.github.libretube.fork.instanceLabel
+ import com.github.libretube.fork.shouldAskReview
+ import com.github.libretube.fork.PlaybackHost
+ import com.github.libretube.helpers.BackgroundHelper
+@@ -113,6 +114,7 @@ import com.github.libretube.util.TextUtils.toTimeInSeconds
+ import com.google.android.material.snackbar.Snackbar
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.runBlocking
+ import kotlinx.coroutines.withContext
+@@ -586,6 +588,8 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+         }
+     }
+ 
++    private var instanceComments: Job? = null
++
+     /**
+      * Only when the player is in sight: not in the background, in picture in picture or minimized.
+      * Autoplay goes on behind the sheet.
+@@ -750,7 +754,11 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+             false
+         )
+ 
+-        binding.relPlayerNotes.setOnClickListener {
++        childFragmentManager.setFragmentResultListener(NotesSheet.CLOSED, viewLifecycleOwner) { _, _ ->
++            showInstanceComments()
++        }
++
++        binding.instanceToggle.setOnClickListener {
+             if (!::streams.isInitialized) return@setOnClickListener
+ 
+             // set the max height to not cover the currently playing video
+@@ -1157,6 +1165,15 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+     }
+ 
+     @SuppressLint("SetTextI18n")
++    private fun showInstanceComments() {
++        if (!::streams.isInitialized) return
++        val id = videoId
++        instanceComments?.cancel()
++        instanceComments = viewLifecycleOwner.lifecycleScope.launch {
++            instanceLabel(requireContext(), id) { binding.instanceToggle.text = it }
++        }
++    }
++
+     private fun updatePlayerView() {
+         dismissCommentsSheet()
+ 
+@@ -1194,6 +1211,9 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+             relPlayerDownload.isVisible = !streams.isLive && !isOffline
+         }
+         playerControlsBinding.exoTitle.text = streams.title
++        // not the count of the video before
++        binding.instanceToggle.setText(R.string.fork_instance_comments)
++        showInstanceComments()
+ 
+         // init the chapters recyclerview
+         chaptersViewModel.chaptersLiveData.postValue(streams.chapters)
+diff --git a/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt b/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
+index d26042bee..4b4fcd33a 100644
+--- a/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
++++ b/app/src/main/java/com/github/libretube/ui/sheets/VideoOptionsBottomSheet.kt
+@@ -57,7 +57,6 @@ class VideoOptionsBottomSheet : BaseBottomSheet() {
+         }
+ 
+         optionsList += listOf(
+-            R.string.fork_review_and_notes,
+             R.string.fork_transcript_and_summary,
+             R.string.addToPlaylist,
+             R.string.download,
+@@ -78,9 +77,6 @@ class VideoOptionsBottomSheet : BaseBottomSheet() {
+                         audioOnlyPlayerRequested = true
+                     )
+                 }
+-                R.string.fork_review_and_notes -> {
+-                    NotesSheet.of(streamItem).show(parentFragmentManager)
+-                }
+                 R.string.fork_transcript_and_summary -> {
+                     NotesSheet.of(streamItem, summary = true).show(parentFragmentManager)
+                 }
+diff --git a/app/src/main/res/layout-land/fragment_player.xml b/app/src/main/res/layout-land/fragment_player.xml
+index 76975e45f..5ad8c27d6 100644
+--- a/app/src/main/res/layout-land/fragment_player.xml
++++ b/app/src/main/res/layout-land/fragment_player.xml
+@@ -43,12 +43,6 @@
+                     android:orientation="horizontal"
+                     android:paddingHorizontal="2dp">
+ 
+-                    <com.google.android.material.button.MaterialButton
+-                        android:id="@+id/relPlayer_notes"
+-                        style="@style/PlayerActionsButton"
+-                        android:text="@string/fork_comments"
+-                        app:icon="@drawable/ic_edit" />
+-
+                     <com.google.android.material.button.MaterialButton
+                         android:id="@+id/relPlayer_summary"
+                         style="@style/PlayerActionsButton"
+@@ -162,6 +156,19 @@
+                 android:layout_height="wrap_content"
+                 android:visibility="gone" />
+ 
++            <com.google.android.material.button.MaterialButton
++                android:id="@+id/instance_toggle"
++                style="@style/PlayerActionsButton"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginHorizontal="12dp"
++                android:layout_marginVertical="16dp"
++                android:text="@string/fork_instance_comments"
++                android:textAlignment="viewStart"
++                android:textColor="?colorPrimary"
++                app:drawableEndCompat="@drawable/ic_arrow_up_down"
++                app:drawableTint="?colorPrimary" />
++
+             <com.google.android.material.button.MaterialButton
+                 android:id="@+id/comments_toggle"
+                 style="@style/PlayerActionsButton"
+diff --git a/app/src/main/res/layout/fragment_player.xml b/app/src/main/res/layout/fragment_player.xml
+index 8a3a88bbe..a07252e14 100644
+--- a/app/src/main/res/layout/fragment_player.xml
++++ b/app/src/main/res/layout/fragment_player.xml
+@@ -43,12 +43,6 @@
+                     android:orientation="horizontal"
+                     android:paddingHorizontal="2dp">
+ 
+-                    <com.google.android.material.button.MaterialButton
+-                        android:id="@+id/relPlayer_notes"
+-                        style="@style/PlayerActionsButton"
+-                        android:text="@string/fork_comments"
+-                        app:icon="@drawable/ic_edit" />
+-
+                     <com.google.android.material.button.MaterialButton
+                         android:id="@+id/relPlayer_summary"
+                         style="@style/PlayerActionsButton"
+@@ -150,6 +144,19 @@
+                     android:textSize="12sp" />
+             </LinearLayout>
+ 
++            <com.google.android.material.button.MaterialButton
++                android:id="@+id/instance_toggle"
++                style="@style/PlayerActionsButton"
++                android:layout_width="match_parent"
++                android:layout_height="wrap_content"
++                android:layout_marginHorizontal="20dp"
++                android:layout_marginTop="10dp"
++                android:text="@string/fork_instance_comments"
++                android:textAlignment="viewStart"
++                android:textColor="?colorPrimary"
++                app:drawableEndCompat="@drawable/ic_arrow_up_down"
++                app:drawableTint="?colorPrimary" />
++
+             <com.google.android.material.button.MaterialButton
+                 android:id="@+id/comments_toggle"
+                 style="@style/PlayerActionsButton"
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index e50246a81..9f2940886 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -25,8 +25,7 @@
+     <string name="fork_summary_by">Écrit par %1$s</string>
+     <string name="fork_show_transcript">Afficher le transcript</string>
+     <string name="fork_summary_model">Modèle de résumé</string>
+-    <string name="fork_comments">Mon avis</string>
+-    <string name="fork_review_and_notes">Mon avis et commentaires</string>
++    <string name="fork_instance_comments">Commentaires de l\'instance</string>
+     <string name="fork_transcript_and_summary">Transcript et résumé</string>
+     <string name="fork_comment">Ajouter un commentaire</string>
+     <string name="fork_rating_1">Nul</string>
+@@ -61,14 +60,14 @@
+     <string name="fork_sync_offline">Pas de réseau.</string>
+     <string name="fork_sync_now">Synchroniser</string>
+     <string name="fork_ask_review">Demander un avis à la fin</string>
+-    <string name="fork_ask_review_summary">Ouvre « Mon avis » à la fin d\'une vidéo qui n\'en a pas</string>
++    <string name="fork_ask_review_summary">Ouvre les commentaires de l\'instance à la fin d\'une vidéo sans avis</string>
+     <string name="fork_show_transcript_badge">Transcript</string>
+     <string name="fork_model_search">Tape pour chercher</string>
+     <string name="fork_reviews">Mes avis</string>
+     <string name="fork_reviews_search">Mot ou #tag</string>
+     <string name="fork_reviews_empty">Aucune vidéo notée ou commentée.</string>
+     <string name="fork_reviews_cached">Dernière liste vue.</string>
+-    <string name="fork_server_comments">Commentaires du serveur (hors YouTube)</string>
++    <string name="fork_server_comments">Commentaires de l\'instance (hors YouTube)</string>
+     <string name="fork_you">Toi</string>
+     <string name="fork_private">Privé</string>
+     <string name="fork_public">Public</string>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index 8d0c0eab6..a4b5831a7 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -25,8 +25,7 @@
+     <string name="fork_summary_by">Written by %1$s</string>
+     <string name="fork_show_transcript">Show the transcript</string>
+     <string name="fork_summary_model">Summary model</string>
+-    <string name="fork_comments">My review</string>
+-    <string name="fork_review_and_notes">My review and comments</string>
++    <string name="fork_instance_comments">Instance comments</string>
+     <string name="fork_transcript_and_summary">Transcript and summary</string>
+     <string name="fork_comment">Add a comment</string>
+     <string name="fork_rating_1">Bad</string>
+@@ -61,14 +60,14 @@
+     <string name="fork_sync_offline">No network.</string>
+     <string name="fork_sync_now">Sync now</string>
+     <string name="fork_ask_review">Ask for a review at the end</string>
+-    <string name="fork_ask_review_summary">Opens \'My review\' when a video without one ends</string>
++    <string name="fork_ask_review_summary">Opens the instance comments when a video without a rating ends</string>
+     <string name="fork_show_transcript_badge">Transcript</string>
+     <string name="fork_model_search">Type to search</string>
+     <string name="fork_reviews">My reviews</string>
+     <string name="fork_reviews_search">Word or #tag</string>
+     <string name="fork_reviews_empty">No rated or commented video.</string>
+     <string name="fork_reviews_cached">Last list seen.</string>
+-    <string name="fork_server_comments">Server comments (not YouTube)</string>
++    <string name="fork_server_comments">Instance comments (not YouTube)</string>
+     <string name="fork_you">You</string>
+     <string name="fork_private">Private</string>
+     <string name="fork_public">Public</string>
+-- 
+2.47.3
+
