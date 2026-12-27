@@ -1,0 +1,433 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Sun, 27 Dec 2026 02:46:30 +0100
+Subject: [PATCH] feat: show ratings to the others, and send and read
+ recommendations
+
+---
+ .../java/com/github/libretube/fork/Backend.kt | 55 +++++++++++++
+ .../com/github/libretube/fork/NotesSheet.kt   | 82 ++++++++++++++++++-
+ .../github/libretube/fork/ReviewsFragment.kt  | 48 ++++++++++-
+ app/src/main/res/layout/fork_notes_sheet.xml  | 29 +++++++
+ app/src/main/res/layout/fork_reviews.xml      | 25 ++++++
+ app/src/main/res/values-fr/fork_strings.xml   | 11 +++
+ app/src/main/res/values/fork_strings.xml      | 11 +++
+ 7 files changed, 255 insertions(+), 6 deletions(-)
+
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index 659b034be..00ef954a3 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -80,6 +80,45 @@ data class MessageUpload(
+     val parent_id: String?
+ )
+ 
++@Serializable
++data class Reaction(val author: String, val rating: Int)
++
++@Serializable
++data class VideoReaction(val public: Boolean = false, val others: List<Reaction> = emptyList())
++
++@Serializable
++data class ReactionUpload(val public: Boolean)
++
++@Serializable
++data class SharedVideo(
++    val video_id: String,
++    val title: String? = null,
++    val channel: String? = null,
++    // for a recommendation
++    val author: String? = null,
++    val text: String = "",
++    // for a video that others liked
++    val reactions: List<Reaction> = emptyList()
++)
++
++@Serializable
++data class Member(val id: Long, val name: String)
++
++@Serializable
++data class Recommendations(
++    val received: List<SharedVideo> = emptyList(),
++    val liked: List<SharedVideo> = emptyList(),
++    val members: List<Member> = emptyList()
++)
++
++@Serializable
++data class RecommendationUpload(val to: Long, val text: String)
++
++val RATING_EMOJIS = listOf("😡", "😕", "😐", "🙂", "🤩")
++
++fun List<Reaction>.describe() =
++    joinToString(" · ") { "${RATING_EMOJIS.getOrNull(it.rating - 1).orEmpty()} ${it.author}" }
++
+ @Serializable
+ data class VideoState(
+     val rating: Int? = null,
+@@ -184,6 +223,22 @@ interface BackendApi {
+         @Body message: MessageUpload
+     )
+ 
++    @GET("api/videos/{id}/reaction")
++    suspend fun getReaction(@Path("id") videoId: String): VideoReaction
++
++    @PUT("api/videos/{id}/reaction")
++    suspend fun putReaction(@Path("id") videoId: String, @Body reaction: ReactionUpload)
++
++    @GET("api/recommendations")
++    suspend fun getRecommendations(): Recommendations
++
++    @PUT("api/videos/{id}/recommendations/{recommendation}")
++    suspend fun putRecommendation(
++        @Path("id") videoId: String,
++        @Path("recommendation") recommendationId: String,
++        @Body recommendation: RecommendationUpload
++    )
++
+     @PUT
+     suspend fun put(@Url path: String, @Body body: RequestBody)
+ 
+diff --git a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+index 286f002af..41d4c5508 100644
+--- a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
++++ b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+@@ -87,6 +87,9 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     // null while the server can't be reached, or is older than 1.10
+     private var threads: List<CommentThread>? = null
+ 
++    // null while the server can't be reached, or doesn't share ratings
++    private var reaction: VideoReaction? = null
++
+     // kept until it is sent, so that a second try doesn't post twice
+     private var postId = UUID.randomUUID().toString()
+ 
+@@ -112,6 +115,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         binding.summaryPage.isVisible = showsSummary
+ 
+         setupRating()
++        setupSharing()
+         setupComposer()
+         setupSummary()
+         load()
+@@ -126,6 +130,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+                 try {
+                     Outbox.refresh(videoId)?.let { state = it }
+                     loadThreads()
++                    loadReaction()
+                 } catch (e: IOException) {
+                     if (e is BackendNotConfigured) throw e
+                     showMessage(getString(R.string.fork_offline))
+@@ -148,6 +153,62 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         }
+     }
+ 
++    private suspend fun loadReaction() {
++        try {
++            reaction = Backend.api.getReaction(videoId)
++        } catch (e: HttpException) {
++            if (e.code() != 404) throw e // an older server shares no rating
++        }
++    }
++
++    private fun setupSharing() {
++        binding.ratingPublic.setOnClickListener {
++            val public = binding.ratingPublic.isChecked
++            request {
++                try {
++                    Backend.api.putReaction(videoId, ReactionUpload(public))
++                    reaction = reaction?.copy(public = public)
++                } finally {
++                    if (_binding != null) showRating()
++                }
++            }
++        }
++        binding.recommend.setOnClickListener {
++            request {
++                val members = Backend.api.getRecommendations().members
++                if (members.isEmpty()) showMessage(getString(R.string.fork_no_member))
++                else chooseMember(members)
++            }
++        }
++    }
++
++    private fun chooseMember(members: List<Member>) {
++        val names = listOf(getString(R.string.fork_everyone)) + members.map { it.name }
++        MaterialAlertDialogBuilder(requireContext())
++            .setTitle(R.string.fork_recommend_to)
++            .setItems(names.toTypedArray()) { _, index ->
++                // 0 is everyone
++                recommend(if (index == 0) 0 else members[index - 1].id)
++            }
++            .setNegativeButton(R.string.cancel, null)
++            .show()
++    }
++
++    private fun recommend(to: Long, id: String = UUID.randomUUID().toString(), draft: String = "") {
++        askText(R.string.fork_recommend_text, draft, R.string.fork_send, allowEmpty = true) { text ->
++            request {
++                var isSent = false
++                try {
++                    Backend.api.putRecommendation(videoId, id, RecommendationUpload(to, text))
++                    isSent = true
++                    showMessage(getString(R.string.fork_recommended_sent))
++                } finally {
++                    if (!isSent && _binding != null) recommend(to, id, text)
++                }
++            }
++        }
++    }
++
+     private fun showState() {
+         showRating()
+         showComments()
+@@ -198,7 +259,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     }
+ 
+     private fun setupRating() {
+-        for ((index, emoji) in RATINGS.withIndex()) {
++        for ((index, emoji) in RATING_EMOJIS.withIndex()) {
+             val item = ForkRatingItemBinding.inflate(layoutInflater, binding.rating, true)
+             item.emoji.text = emoji
+             item.label.setText(RATING_LABELS[index])
+@@ -207,6 +268,8 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+             item.root.setOnClickListener {
+                 // the same one again removes it
+                 val rating = (index + 1).takeIf { it != state.rating }
++                // the server forgets the public one with the rating
++                if (rating == null) reaction = reaction?.copy(public = false)
+                 val body = RatingUpload(video.title, video.uploaderName, video.duration, rating)
+                 save("rating", JsonHelper.json.encodeToString(body)) { it.copy(rating = rating) }
+             }
+@@ -223,6 +286,12 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+             item.setCardBackgroundColor(if (isSelected) selectedColor else Color.TRANSPARENT)
+             item.alpha = if (isSelected || state.rating == null) 1f else 0.5f
+         }
++        val shared = reaction
++        binding.ratingPublic.isVisible = shared != null && state.rating != null
++        binding.ratingPublic.isChecked = shared?.public == true
++        binding.recommend.isVisible = shared != null
++        binding.otherRatings.isVisible = !shared?.others.isNullOrEmpty()
++        binding.otherRatings.text = shared?.others?.describe()
+     }
+ 
+     private fun setupComposer() {
+@@ -400,7 +469,13 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         askText(R.string.fork_edit, comment.text, R.string.save) { saveComment(comment.copy(text = it)) }
+     }
+ 
+-    private fun askText(@StringRes title: Int, text: String, @StringRes ok: Int, done: (String) -> Unit) {
++    private fun askText(
++        @StringRes title: Int,
++        text: String,
++        @StringRes ok: Int,
++        allowEmpty: Boolean = false,
++        done: (String) -> Unit
++    ) {
+         val field = TextInputEditText(requireContext())
+         field.inputType = binding.comment.inputType
+         field.filters = binding.comment.filters
+@@ -416,7 +491,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+             .setNegativeButton(R.string.cancel, null)
+             .setPositiveButton(ok) { _, _ ->
+                 val written = field.text.toString().trim()
+-                if (written.isNotEmpty()) done(written)
++                if (allowEmpty || written.isNotEmpty()) done(written)
+             }
+             .show()
+     }
+@@ -568,7 +643,6 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     }
+ 
+     companion object {
+-        private val RATINGS = listOf("😡", "😕", "😐", "🙂", "🤩")
+         private val RATING_LABELS = listOf(
+             R.string.fork_rating_1,
+             R.string.fork_rating_2,
+diff --git a/app/src/main/java/com/github/libretube/fork/ReviewsFragment.kt b/app/src/main/java/com/github/libretube/fork/ReviewsFragment.kt
+index 25eb38709..78629df21 100644
+--- a/app/src/main/java/com/github/libretube/fork/ReviewsFragment.kt
++++ b/app/src/main/java/com/github/libretube/fork/ReviewsFragment.kt
+@@ -74,9 +74,53 @@ class ReviewsFragment : Fragment(R.layout.fork_reviews) {
+             query = text
+             load(1, delayMillis = 400)
+         }
+-        load(1)
++        binding.sources.setOnCheckedStateChangeListener { _, _ ->
++            val shared = binding.recommended.isChecked
++            binding.searchLayout.isVisible = !shared
++            adapter.items.clear()
++            @Suppress("NotifyDataSetChanged")
++            adapter.notifyDataSetChanged()
++            showMessage(null)
++            if (shared) loadShared() else load(1)
++        }
++        if (binding.recommended.isChecked) loadShared() else load(1)
+     }
+ 
++    /**
++     * What the other members recommend or liked, shown like the reviews.
++     */
++    private fun loadShared() {
++        job?.cancel()
++        hasMore = false
++        val context = requireContext().applicationContext
++        job = viewLifecycleOwner.lifecycleScope.launch {
++            try {
++                val found = withContext(Dispatchers.IO) { Backend.api.getRecommendations() }
++                val received = found.received.map {
++                    it.toReview(
++                        listOf(getString(R.string.fork_recommended_by, it.author), it.text)
++                            .filter(String::isNotEmpty).joinToString("\n")
++                    )
++                }
++                val liked = found.liked.map {
++                    it.toReview(getString(R.string.fork_liked_by, it.reactions.describe()))
++                }
++                adapter.items.clear()
++                adapter.items += received + liked
++                showMessage(getString(R.string.fork_recommendations_empty).takeIf { adapter.items.isEmpty() })
++            } catch (e: CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                showMessage(withContext(Dispatchers.IO) { e.backendMessage(context) })
++            }
++            @Suppress("NotifyDataSetChanged")
++            adapter.notifyDataSetChanged()
++        }
++    }
++
++    private fun SharedVideo.toReview(line: String) =
++        Review(video_id, title, channel, comments = listOf(ReviewComment(video_id, null, line, 0)))
++
+     private fun load(wanted: Int, delayMillis: Long = 0) {
+         job?.cancel()
+         val context = requireContext().applicationContext
+@@ -147,7 +191,7 @@ private class ReviewAdapter : RecyclerView.Adapter<ReviewHolder>() {
+         holder.binding.apply {
+             ImageHelper.loadImage("https://i.ytimg.com/vi/${review.video_id}/mqdefault.jpg", thumbnail)
+             title.text = review.title ?: review.video_id
+-            val rating = review.rating?.let { listOf("😡", "😕", "😐", "🙂", "🤩").getOrNull(it - 1) }
++            val rating = review.rating?.let { RATING_EMOJIS.getOrNull(it - 1) }
+             details.text = listOfNotNull(rating, review.channel).joinToString(" · ")
+             header.setOnClickListener { open() }
+ 
+diff --git a/app/src/main/res/layout/fork_notes_sheet.xml b/app/src/main/res/layout/fork_notes_sheet.xml
+index 0b5331048..3f634720d 100644
+--- a/app/src/main/res/layout/fork_notes_sheet.xml
++++ b/app/src/main/res/layout/fork_notes_sheet.xml
+@@ -73,6 +73,35 @@
+                             android:layout_marginVertical="8dp"
+                             android:orientation="horizontal" />
+ 
++                        <com.google.android.material.chip.ChipGroup
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content">
++
++                            <com.google.android.material.chip.Chip
++                                android:id="@+id/rating_public"
++                                style="@style/Widget.Material3.Chip.Filter"
++                                android:layout_width="wrap_content"
++                                android:layout_height="wrap_content"
++                                android:text="@string/fork_rating_public"
++                                android:visibility="gone" />
++
++                            <com.google.android.material.chip.Chip
++                                android:id="@+id/recommend"
++                                style="@style/Widget.Material3.Chip.Assist"
++                                android:layout_width="wrap_content"
++                                android:layout_height="wrap_content"
++                                android:text="@string/fork_recommend"
++                                android:visibility="gone" />
++                        </com.google.android.material.chip.ChipGroup>
++
++                        <TextView
++                            android:id="@+id/other_ratings"
++                            android:layout_width="match_parent"
++                            android:layout_height="wrap_content"
++                            android:paddingBottom="8dp"
++                            android:textColor="?attr/colorOnSurfaceVariant"
++                            android:visibility="gone" />
++
+                         <com.google.android.material.textfield.TextInputLayout
+                             style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                             android:layout_width="match_parent"
+diff --git a/app/src/main/res/layout/fork_reviews.xml b/app/src/main/res/layout/fork_reviews.xml
+index fdb294028..a5a681288 100644
+--- a/app/src/main/res/layout/fork_reviews.xml
++++ b/app/src/main/res/layout/fork_reviews.xml
+@@ -5,7 +5,32 @@
+     android:layout_height="match_parent"
+     android:orientation="vertical">
+ 
++    <com.google.android.material.chip.ChipGroup
++        android:id="@+id/sources"
++        android:layout_width="match_parent"
++        android:layout_height="wrap_content"
++        android:layout_marginHorizontal="12dp"
++        app:selectionRequired="true"
++        app:singleSelection="true">
++
++        <com.google.android.material.chip.Chip
++            android:id="@+id/mine"
++            style="@style/Widget.Material3.Chip.Filter"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:checked="true"
++            android:text="@string/fork_reviews" />
++
++        <com.google.android.material.chip.Chip
++            android:id="@+id/recommended"
++            style="@style/Widget.Material3.Chip.Filter"
++            android:layout_width="wrap_content"
++            android:layout_height="wrap_content"
++            android:text="@string/fork_recommended" />
++    </com.google.android.material.chip.ChipGroup>
++
+     <com.google.android.material.textfield.TextInputLayout
++        android:id="@+id/search_layout"
+         style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+         android:layout_width="match_parent"
+         android:layout_height="wrap_content"
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index c22107318..e50246a81 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -75,4 +75,15 @@
+     <string name="fork_reply">Répondre</string>
+     <string name="fork_reply_private">Réponse privée</string>
+     <string name="fork_reply_public">Réponse publique</string>
++    <string name="fork_rating_public">Note publique</string>
++    <string name="fork_recommend">Recommander</string>
++    <string name="fork_recommend_to">Recommander à</string>
++    <string name="fork_everyone">Tout le monde</string>
++    <string name="fork_recommend_text">Un mot (facultatif)</string>
++    <string name="fork_recommended_sent">Recommandation envoyée</string>
++    <string name="fork_no_member">Il n\'y a pas encore d\'autre membre.</string>
++    <string name="fork_recommended">Recommandées</string>
++    <string name="fork_recommended_by">%1$s te la recommande</string>
++    <string name="fork_liked_by">Aimée par %1$s</string>
++    <string name="fork_recommendations_empty">Rien de recommandé pour l\'instant.</string>
+ </resources>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index b1739a3ce..8d0c0eab6 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -75,4 +75,15 @@
+     <string name="fork_reply">Reply</string>
+     <string name="fork_reply_private">Private reply</string>
+     <string name="fork_reply_public">Public reply</string>
++    <string name="fork_rating_public">Public rating</string>
++    <string name="fork_recommend">Recommend</string>
++    <string name="fork_recommend_to">Recommend to</string>
++    <string name="fork_everyone">Everyone</string>
++    <string name="fork_recommend_text">A few words (optional)</string>
++    <string name="fork_recommended_sent">Recommendation sent</string>
++    <string name="fork_no_member">There is no other member yet.</string>
++    <string name="fork_recommended">Recommended</string>
++    <string name="fork_recommended_by">%1$s recommends it to you</string>
++    <string name="fork_liked_by">Liked by %1$s</string>
++    <string name="fork_recommendations_empty">No recommendation yet.</string>
+ </resources>
+-- 
+2.47.3
+
