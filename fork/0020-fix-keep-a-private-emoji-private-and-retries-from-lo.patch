@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Sun, 27 Dec 2026 09:49:28 +0100
+Subject: [PATCH] fix: keep a private emoji private, and retries from losing an
+ edit
+
+A refused request no longer blocks the lock, a removal made offline takes the
+public emoji back, and the emoji row hides while the next video loads. An edited
+retry gets a new id, and closing the sheet doesn't reopen the reply dialog.
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../com/github/libretube/fork/InstanceCard.kt  |  7 ++++++-
+ .../com/github/libretube/fork/NotesSheet.kt    | 18 ++++++++++++++----
+ .../java/com/github/libretube/fork/Outbox.kt   |  2 +-
+ .../com/github/libretube/fork/RatingRow.kt     | 12 +++++++++++-
+ .../libretube/ui/fragments/PlayerFragment.kt   |  7 +++++++
+ 5 files changed, 39 insertions(+), 7 deletions(-)
+
+diff --git a/app/src/main/java/com/github/libretube/fork/InstanceCard.kt b/app/src/main/java/com/github/libretube/fork/InstanceCard.kt
+index 8b59dc7cf..9ecf22ea5 100644
+--- a/app/src/main/java/com/github/libretube/fork/InstanceCard.kt
++++ b/app/src/main/java/com/github/libretube/fork/InstanceCard.kt
+@@ -3,6 +3,7 @@ package com.github.libretube.fork
+ import android.content.Context
+ import com.github.libretube.R
+ import kotlinx.coroutines.CancellationException
++import retrofit2.HttpException
+ 
+ /**
+  * What the card under the video says: how many comments the instance has. First with
+@@ -17,7 +18,11 @@ suspend fun instanceLabel(context: Context, videoId: String, show: (String) -> U
+     label(Outbox.cached(videoId), 0)
+     try {
+         val state = Outbox.refresh(videoId)
+-        val posts = Backend.api.getThreads(videoId).filter { it.public }.sumOf { 1 + it.replies.size }
++        val posts = try {
++            Backend.api.getThreads(videoId).filter { it.public }.sumOf { 1 + it.replies.size }
++        } catch (_: HttpException) {
++            0 // a server without threads
++        }
+         label(state, posts)
+     } catch (e: CancellationException) {
+         throw e
+diff --git a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+index 81df9d0d6..acffc8d56 100644
+--- a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
++++ b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+@@ -47,6 +47,8 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
+ import com.google.android.material.textfield.TextInputEditText
+ import java.io.IOException
+ import java.util.UUID
++import kotlinx.coroutines.isActive
++import kotlinx.coroutines.currentCoroutineContext
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.FlowPreview
+@@ -92,6 +94,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+ 
+     // kept until it is sent, so that a second try doesn't post twice
+     private var postId = UUID.randomUUID().toString()
++    private var postText = ""
+ 
+     override fun getSheetMaxHeightPx() =
+         if (parentFragment is PlaybackHost) commonPlayerViewModel.maxSheetHeightPx
+@@ -243,12 +246,17 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     private fun publish() {
+         val message = message(binding.comment.text.toString().trim(), true, null,
+             momentS.takeIf { binding.withMoment.isChecked })
++        // the server ignores a second send of an id: an edited text needs a new one
++        if (message.text != postText) {
++            postId = UUID.randomUUID().toString()
++            postText = message.text
++        }
+         binding.comment.isEnabled = false
+         binding.send.isEnabled = false
+         send(postId, message) { isSent ->
+             binding.comment.isEnabled = true
+             if (isSent) {
+-                postId = UUID.randomUUID().toString()
++                postText = ""
+                 binding.isPublic.isChecked = false
+                 binding.comment.text = null
+             }
+@@ -274,7 +282,8 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+                 )
+             }
+         } finally {
+-            if (_binding != null) done(isSent)
++            // not when the sheet closes: a reply dialog would open over the player
++            if (currentCoroutineContext().isActive && _binding != null) done(isSent)
+         }
+         loadThreads()
+         showComments()
+@@ -284,8 +293,9 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         val title = if (thread.public) R.string.fork_reply_public else R.string.fork_reply_private
+         askText(title, draft, R.string.fork_send) { text ->
+             openThreads += thread.id
+-            send(id, message(text, thread.public, thread.id, null)) { isSent ->
+-                if (!isSent) reply(thread, id, text)
++            val sentId = if (draft.isEmpty() || text == draft) id else UUID.randomUUID().toString()
++            send(sentId, message(text, thread.public, thread.id, null)) { isSent ->
++                if (!isSent) reply(thread, sentId, text)
+             }
+         }
+     }
+diff --git a/app/src/main/java/com/github/libretube/fork/Outbox.kt b/app/src/main/java/com/github/libretube/fork/Outbox.kt
+index edf21e297..cefb128e8 100644
+--- a/app/src/main/java/com/github/libretube/fork/Outbox.kt
++++ b/app/src/main/java/com/github/libretube/fork/Outbox.kt
+@@ -112,7 +112,7 @@ object Outbox {
+ 
+     /** Keep on the phone a comment that the server already has. */
+     suspend fun add(videoId: String, comment: Comment) =
+-        dao.update(videoId, null) { it.copy(comments = it.comments + comment) }
++        dao.update(videoId, null) { it.copy(comments = it.comments.filter { c -> c.id != comment.id } + comment) }
+ 
+     suspend fun saveSummary(videoId: String, summary: VideoSummary) =
+         dao.update(videoId, null) { it.copy(summary = summary) }
+diff --git a/app/src/main/java/com/github/libretube/fork/RatingRow.kt b/app/src/main/java/com/github/libretube/fork/RatingRow.kt
+index 4b2ae4832..d9f1983c1 100644
+--- a/app/src/main/java/com/github/libretube/fork/RatingRow.kt
++++ b/app/src/main/java/com/github/libretube/fork/RatingRow.kt
+@@ -25,6 +25,7 @@ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.NonCancellable
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
++import retrofit2.HttpException
+ 
+ /**
+  * My emoji for a video, private unless the lock is opened. A public one that is liked recommends the
+@@ -96,6 +97,11 @@ class RatingRow(context: Context, attrs: AttributeSet?) : LinearLayout(context,
+                 Outbox.save(id, "api/videos/$id/rating", JsonHelper.json.encodeToString(body)) {
+                     it.copy(rating = rating)
+                 }
++                // queued apart: offline, the next emoji replaces the removal, and would stay public
++                if (rating == null) {
++                    val private = JsonHelper.json.encodeToString(ReactionUpload(false))
++                    Outbox.save(id, "api/videos/$id/reaction", private) { it }
++                }
+             }
+             // a load started before the tap would have put the old emoji back
+             if (this@RatingRow.video === video) show(video)
+@@ -109,7 +115,11 @@ class RatingRow(context: Context, attrs: AttributeSet?) : LinearLayout(context,
+         binding.lock.isEnabled = false
+         scope?.launch {
+             try {
+-                Outbox.flush() // the server needs the emoji before it can show it
++                try {
++                    Outbox.flush() // the server needs the emoji before it can show it
++                } catch (_: HttpException) {
++                    // a refused request, maybe of another video, must not keep this one public
++                }
+                 Backend.api.putReaction(id, ReactionUpload(public))
+                 if (video === shown) reaction = reaction?.copy(public = public)
+             } catch (e: CancellationException) {
+diff --git a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+index 39d1c0ca9..1f07595a1 100644
+--- a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
++++ b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+@@ -318,6 +318,8 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+             super.onPlaylistMetadataChanged(mediaMetadata)
+ 
+             mediaMetadata.extras?.getString(IntentData.videoId)?.let {
++                // the emoji row still belongs to the previous video until the new one is loaded
++                if (it != videoId) _binding?.ratingRow?.isVisible = false
+                 videoId = it
+                 if (_binding != null) playerBackgroundBinding.autoplayCountdown.cancelAndHideCountdown()
+ 
+@@ -1164,10 +1166,14 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+         )
+     }
+ 
++    private var streamsVideoId: String? = null
++
+     @SuppressLint("SetTextI18n")
+     private fun showInstanceComments() {
+         if (!::streams.isInitialized) return
+         val id = videoId
++        // during a transition, the streams are still those of the previous video
++        if (id != streamsVideoId) return
+         binding.ratingRow.show(streams.toStreamItem(id))
+         instanceComments?.cancel()
+         instanceComments = viewLifecycleOwner.lifecycleScope.launch {
+@@ -1176,6 +1182,7 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+     }
+ 
+     private fun updatePlayerView() {
++        streamsVideoId = videoId
+         dismissCommentsSheet()
+ 
+         setPlayerDefaults()
+-- 
+2.47.3
+
