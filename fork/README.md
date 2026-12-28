@@ -24,6 +24,7 @@ Ce fork suit [LibreTube](https://github.com/libre-tube/LibreTube) : la dernière
 | `0018` | Commentaires de l'instance sous la vidéo, avec mon emoji ; les menus ne gardent que « Transcript et résumé » | oui |
 | `0019` | Emoji sous la vidéo (privé ou public), commentaires à la manière de YouTube ; plus de recommandation à un membre | oui, 1.10.0-rc.7 |
 | `0020` | Corrections de revue : un emoji privé le reste, un renvoi modifié n'est pas perdu | oui |
+| `0021` | Lecture par le serveur quand YouTube refuse le téléphone (informations ou flux) | oui, 1.10.0-rc.9 |
 
 Le serveur est un projet à part, `thomasdelorge/libretube-server`. Son README contient la table de compatibilité avec les versions de l'app.
 
@@ -51,3 +52,4 @@ Remplacer ensuite les fichiers de `fork/` en gardant leurs noms, puis vérifier 
 - Compiler avec le JDK de mise, pas celui du système (sans `javac`) : `JAVA_HOME=~/.local/share/mise/installs/java/temurin-21…`, et `sdk.dir=$HOME/android-sdk` dans `local.properties`.
 - Le compte n'a pas accès à KVM : lancer l'émulateur dans Docker (image `emu-run`), avec `--device /dev/kvm --group-add $(getent group kvm | cut -d: -f3) --network host`.
 - `adb reverse tcp:8765 tcp:8765` pour joindre un serveur local.
+- L'AVD `Pixel_4a` du T490 vise une image système absente (android-34) : en créer un avec `avdmanager` (image android-35) sous `ANDROID_AVD_HOME`. Après un `docker rm -f` de l'émulateur, supprimer les `*.lock` de l'AVD.

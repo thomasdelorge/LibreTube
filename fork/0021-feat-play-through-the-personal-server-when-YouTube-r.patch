@@ -1,0 +1,410 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Mon, 28 Dec 2026 15:37:51 +0100
+Subject: [PATCH] feat: play through the personal server when YouTube refuses
+ the phone
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../java/com/github/libretube/fork/Backend.kt |  13 +-
+ .../github/libretube/fork/ServerFallback.kt   | 109 ++++++++++++++++
+ .../libretube/services/OnlinePlayerService.kt | 122 +++++++++++++++++-
+ .../libretube/ui/fragments/PlayerFragment.kt  |   6 +-
+ app/src/main/res/values-fr/fork_strings.xml   |   2 +
+ app/src/main/res/values/fork_strings.xml      |   2 +
+ 6 files changed, 247 insertions(+), 7 deletions(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/ServerFallback.kt
+
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index de6842864..42f50be3f 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -176,6 +176,12 @@ interface BackendApi {
+     @POST("api/library")
+     suspend fun syncLibrary(@Body changes: List<LibraryObject>): List<LibraryObject>
+ 
++    @POST("api/videos/{id}/play")
++    suspend fun play(@Path("id") videoId: String): ServerPlay
++
++    @GET("api/videos/{id}/play")
++    suspend fun playState(@Path("id") videoId: String): ServerPlay
++
+     @GET("api/positions")
+     suspend fun getPositions(): List<RemotePosition>
+ 
+@@ -253,8 +259,9 @@ object Backend : PreferenceDataStore() {
+         LibreTubeApp.instance.getSharedPreferences("fork_backend", Context.MODE_PRIVATE)
+     }
+ 
+-    private val baseUrl get() = parseUrl(prefs.getString(URL, "").orEmpty())
+-    val isConfigured get() = baseUrl != null && !prefs.getString(TOKEN, "").isNullOrBlank()
++    val baseUrl get() = parseUrl(prefs.getString(URL, "").orEmpty())
++    val token get() = prefs.getString(TOKEN, "").orEmpty().trim()
++    val isConfigured get() = baseUrl != null && token.isNotEmpty()
+ 
+ 
+     /**
+@@ -263,7 +270,7 @@ object Backend : PreferenceDataStore() {
+     val api: BackendApi
+         get() {
+             val url = baseUrl
+-            val token = prefs.getString(TOKEN, "").orEmpty().trim()
++            val token = token
+             if (url == null || token.isEmpty()) throw BackendNotConfigured()
+ 
+             // a summary can take two minutes
+diff --git a/app/src/main/java/com/github/libretube/fork/ServerFallback.kt b/app/src/main/java/com/github/libretube/fork/ServerFallback.kt
+new file mode 100644
+index 000000000..9ef5305cb
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/ServerFallback.kt
+@@ -0,0 +1,109 @@
++package com.github.libretube.fork
++
++import androidx.media3.common.MediaItem
++import androidx.media3.common.MimeTypes
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.datasource.DefaultHttpDataSource
++import androidx.media3.exoplayer.hls.HlsMediaSource
++import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistTracker
++import androidx.media3.exoplayer.source.MediaSource
++import com.github.libretube.api.obj.Streams
++import kotlinx.coroutines.delay
++import kotlinx.serialization.Serializable
++import java.io.IOException
++
++/**
++ * Where the server is with a video that it downloads for this phone, which YouTube refuses.
++ */
++@Serializable
++data class ServerPlay(
++    val state: String? = null,
++    val error: String? = null,
++    val ready_s: Long = 0,
++    val title: String? = null,
++    val channel: String? = null,
++    val duration_s: Long? = null
++) {
++    /** What is left of the video information when YouTube does not answer the phone. */
++    fun toStreams(videoId: String) = Streams(
++        title = title ?: videoId,
++        description = "",
++        uploader = channel.orEmpty(),
++        uploaderUrl = null,
++        thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
++        category = "",
++        uploaderVerified = false,
++        duration = duration_s ?: 0
++    )
++}
++
++private const val POLL_MS = 2_000L
++private const val MAX_STALLED = 300 // ten minutes without a new second
++private const val MAX_FAILURES = 15 // half a minute without the server
++private const val MARGIN_S = 20
++
++/**
++ * True while the server prepares a video: the player screen must then leave the broken stream alone.
++ */
++@Volatile
++var serverPending = false
++
++/**
++ * Ask the server for a video and wait until it has enough to start at [positionMs].
++ *
++ * @param onAccepted called once the server took the request
++ * @return null if the server stopped making progress
++ */
++suspend fun awaitServerPlay(
++    videoId: String,
++    positionMs: suspend (durationS: Long?) -> Long,
++    onAccepted: suspend () -> Unit
++): ServerPlay? {
++    var play = Backend.api.play(videoId)
++    onAccepted()
++    var stalled = 0
++    var failures = 0
++    while (stalled < MAX_STALLED) {
++        val wanted = positionMs(play.duration_s) / 1000 + MARGIN_S
++        if (play.state == "done" || (play.state == "running" && play.ready_s >= wanted)) return play
++        check(play.state != "failed") { play.error.orEmpty() }
++        delay(POLL_MS)
++        try {
++            // no state: the server restarted or dropped the video, so ask again
++            val next = if (play.state == null) Backend.api.play(videoId) else Backend.api.playState(videoId)
++            stalled = if (next.ready_s > play.ready_s) 0 else stalled + 1
++            play = next
++            failures = 0
++        } catch (e: IOException) {
++            // the phone changes network, for instance
++            if (++failures == MAX_FAILURES) throw e
++        }
++    }
++    return null
++}
++
++/**
++ * The playlist of the server grows while it downloads: it must be read from where asked, at normal
++ * speed, and may stand still for a while.
++ */
++@androidx.annotation.OptIn(UnstableApi::class)
++fun serverMediaSource(videoId: String, item: MediaItem.Builder): MediaSource {
++    val http = DefaultHttpDataSource.Factory()
++        .setDefaultRequestProperties(mapOf("Authorization" to "Bearer ${Backend.token}"))
++    val mediaItem = item
++        .setUri("${Backend.baseUrl}api/stream/$videoId/video.m3u8")
++        .setMimeType(MimeTypes.APPLICATION_M3U8)
++        .setLiveConfiguration(
++            MediaItem.LiveConfiguration.Builder()
++                .setMinPlaybackSpeed(1f)
++                .setMaxPlaybackSpeed(1f)
++                .build()
++        )
++        .build()
++    return HlsMediaSource.Factory(http)
++        // two minutes without a new piece before giving up, instead of fourteen seconds
++        .setPlaylistTrackerFactory { dataSource, errorPolicy, parser, cmcd, executor ->
++            DefaultHlsPlaylistTracker(dataSource, errorPolicy, parser, cmcd, 30.0, executor)
++        }
++        .createMediaSource(mediaItem)
++}
+diff --git a/app/src/main/java/com/github/libretube/services/OnlinePlayerService.kt b/app/src/main/java/com/github/libretube/services/OnlinePlayerService.kt
+index c99a55573..36b34e6ec 100644
+--- a/app/src/main/java/com/github/libretube/services/OnlinePlayerService.kt
++++ b/app/src/main/java/com/github/libretube/services/OnlinePlayerService.kt
+@@ -9,6 +9,7 @@ import androidx.media3.common.Format
+ import androidx.media3.common.MediaItem
+ import androidx.media3.common.MediaItem.SubtitleConfiguration
+ import androidx.media3.common.MimeTypes
++import androidx.media3.common.PlaybackException
+ import androidx.media3.common.Player
+ import androidx.media3.datasource.DefaultDataSource
+ import androidx.media3.exoplayer.hls.HlsMediaSource
+@@ -18,7 +19,12 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
+ import androidx.media3.extractor.ExtractorsFactory
+ import androidx.media3.extractor.text.DefaultSubtitleParserFactory
+ import androidx.media3.extractor.text.SubtitleExtractor
++import com.github.libretube.fork.Backend
++import com.github.libretube.fork.awaitServerPlay
++import com.github.libretube.fork.backendMessage
+ import com.github.libretube.fork.sendOpenedVideo
++import com.github.libretube.fork.serverMediaSource
++import com.github.libretube.fork.serverPending
+ import com.github.libretube.R
+ import com.github.libretube.api.MediaServiceRepository
+ import com.github.libretube.api.SubscriptionHelper
+@@ -41,6 +47,7 @@ import com.github.libretube.player.manifest.SabrManifest
+ import com.github.libretube.util.DeArrowUtil
+ import com.github.libretube.util.PlayingQueue
+ import com.github.libretube.util.YoutubeHlsPlaylistParser
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.Job
+@@ -72,6 +79,10 @@ open class OnlinePlayerService : AbstractPlayerService() {
+      */
+     private var fetchVideoInfoJob: Job? = null
+ 
++    // the video for which the personal server took over, which happens once
++    private var serverVideoId: String? = null
++    private var serverJob: Job? = null
++
+     private val playerListener = object : Player.Listener {
+         override fun onPlaybackStateChanged(playbackState: Int) {
+             when (playbackState) {
+@@ -80,7 +91,8 @@ open class OnlinePlayerService : AbstractPlayerService() {
+                 }
+ 
+                 Player.STATE_IDLE -> {
+-                    onDestroy()
++                    // an error also leads here
++                    if (!fallBackOnError()) onDestroy()
+                 }
+ 
+                 Player.STATE_BUFFERING -> {}
+@@ -132,6 +144,8 @@ open class OnlinePlayerService : AbstractPlayerService() {
+ 
+         // stop any previous task for loading video info
+         fetchVideoInfoJob?.cancelAndJoin()
++        cancelServer()
++        serverVideoId = null
+ 
+         // start loading the video info while keeping a reference to the job
+         // so that it can be canceled once a different video is loaded
+@@ -141,9 +155,16 @@ open class OnlinePlayerService : AbstractPlayerService() {
+                     MediaServiceRepository.instance.getStreams(videoId).let {
+                         DeArrowUtil.deArrowStreams(it, videoId)
+                     }
+-                }  catch (e: Exception) {
++                }  catch (e: CancellationException) {
++                    throw e
++                } catch (e: Exception) {
+                     Log.e(TAG(), e.stackTraceToString())
+-                    toastFromMainDispatcher(e.localizedMessage.orEmpty())
++                    // YouTube refused the phone: the server may still get the video
++                    if (Backend.isConfigured) {
++                        serverJob = scope.launch { playFromServer(timestampMs, known = null) }
++                    } else {
++                        toastFromMainDispatcher(e.localizedMessage.orEmpty())
++                    }
+                     return@withContext null
+                 }
+             } ?: return@launch
+@@ -177,6 +198,101 @@ open class OnlinePlayerService : AbstractPlayerService() {
+         fetchVideoInfoJob = null
+     }
+ 
++    /**
++     * The stream of YouTube stopped on an error: go on from the same moment through the server
++     */
++    private fun fallBackOnError(): Boolean {
++        // the player screen tries the broken stream again by itself, while the server is still working
++        if (serverPending) return true
++        val player = exoPlayer ?: return false
++        val error = player.playerError ?: return false
++        // the errors of the decoder would happen again with the files of the server
++        if (error.errorCode >= PlaybackException.ERROR_CODE_DECODER_INIT_FAILED) return false
++        val known = streams ?: return false
++        if (known.isLive || serverVideoId == videoId || !Backend.isConfigured) return false
++
++        // set at once: the player screen hears about the error right after
++        serverPending = true
++        val position = player.currentPosition
++        serverJob = scope.launch { playFromServer(position, known) }
++        return true
++    }
++
++    private fun cancelServer() {
++        serverJob?.cancel()
++        serverPending = false
++    }
++
++    override fun onDestroy() {
++        fetchVideoInfoJob?.cancel()
++        cancelServer()
++        super.onDestroy()
++    }
++
++    /**
++     * @param startMs where to start, 0 for the saved position if [known] is null
++     * @param known what YouTube said about the video before refusing it
++     */
++    private suspend fun playFromServer(startMs: Long, known: Streams?) {
++        val id = videoId
++        serverVideoId = id
++        serverPending = true
++        val saved = if (known == null && startMs == 0L && watchPositionsEnabled) {
++            DatabaseHelper.getWatchPositionBlocking(id)
++        } else {
++            null
++        }
++        val position = { duration: Long? ->
++            saved?.takeUnless { DatabaseHelper.isVideoWatched(it, duration) } ?: startMs
++        }
++
++        val play = try {
++            awaitServerPlay(id, position) {
++                toastFromMainDispatcher(getString(R.string.fork_server_fallback))
++            }
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            Log.e(TAG(), e.stackTraceToString())
++            serverPending = false
++            toastFromMainDispatcher(e.backendMessage(this))
++            return
++        }
++        if (play == null) {
++            serverPending = false
++            toastFromMainDispatcher(getString(R.string.fork_server_too_slow))
++            return
++        }
++        if (id != videoId) return
++
++        val info = known ?: play.toStreams(id)
++        streams = info
++        if (known == null) {
++            val item = info.toStreamItem(id)
++            PlayingQueue.updateCurrent(item)
++            if (!PlayingQueue.hasNext()) {
++                PlayingQueue.updateQueue(item, playlistId, channelId, emptyList())
++            }
++        }
++        val segments = if (known == null) getSponsorBlockSegments() else null
++
++        withContext(Dispatchers.Main) {
++            val player = exoPlayer ?: return@withContext
++            val item = MediaItem.Builder().setMetadata(info, id)
++            // exactly 0 is taken for "the live edge" of a playlist that still grows
++            // the viewer may have moved since the error
++            val startAt = if (known == null) position(info.duration) else player.currentPosition
++            player.setMediaSource(serverMediaSource(id, item), startAt.coerceAtLeast(1))
++            if (known == null) {
++                player.playWhenReady = PlayerHelper.playAutomatically || isAudioOnlyPlayer
++            }
++            serverPending = false
++            player.prepare()
++            // after the media item, whose metadata clears the marks of the screen
++            segments?.let { setSponsorBlockSegments(it) }
++        }
++    }
++
+     private fun configurePlayer(seekToPositionMs: Long) {
+         // seek to the previous position if available
+         if (seekToPositionMs != 0L) {
+diff --git a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+index 1f07595a1..05f991e90 100644
+--- a/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
++++ b/app/src/main/java/com/github/libretube/ui/fragments/PlayerFragment.kt
+@@ -49,6 +49,7 @@ import androidx.media3.common.PlaybackException
+ import androidx.media3.common.Player
+ import androidx.media3.session.MediaController
+ import androidx.recyclerview.widget.LinearLayoutManager
++import com.github.libretube.fork.serverPending
+ import com.github.libretube.R
+ import com.github.libretube.api.JsonHelper
+ import com.github.libretube.api.obj.ChapterSegment
+@@ -277,7 +278,8 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+             }
+ 
+             // listen for the stop button in the notification
+-            if (playbackState == PlaybackState.STATE_STOPPED &&
++            // STOPPED is also the state after an error, from which the server may take over
++            if (playbackState == PlaybackState.STATE_STOPPED && !serverPending &&
+                 PictureInPictureCompat.isInPictureInPictureMode(requireActivity())
+             ) {
+                 // finish PiP by finishing the activity
+@@ -344,6 +346,8 @@ class PlayerFragment : Fragment(R.layout.fragment_player), CustomPlayerCallback,
+          */
+         override fun onPlayerError(error: PlaybackException) {
+             super.onPlayerError(error)
++            // playing again would ask YouTube for the refused stream while the server prepares it
++            if (serverPending) return
+             try {
+                 playerController.play()
+             } catch (e: Exception) {
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index 07b37abf7..7af257ca3 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -86,4 +86,6 @@
+         <item quantity="one">%d réponse</item>
+         <item quantity="other">%d réponses</item>
+     </plurals>
++    <string name="fork_server_fallback">YouTube bloque la lecture : bascule sur ton serveur, le chargement peut prendre un peu de temps</string>
++    <string name="fork_server_too_slow">Ton serveur ne parvient pas à récupérer cette vidéo</string>
+ </resources>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index 719671eac..072017f28 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -86,4 +86,6 @@
+         <item quantity="one">%d reply</item>
+         <item quantity="other">%d replies</item>
+     </plurals>
++    <string name="fork_server_fallback">YouTube is blocking this phone: playing through your server, loading may take a while</string>
++    <string name="fork_server_too_slow">Your server is not getting this video</string>
+ </resources>
+-- 
+2.47.3
+
