@@ -7,12 +7,13 @@ Subject: [PATCH] feat: play through the personal server when YouTube refuses
 Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
 ---
  .../java/com/github/libretube/fork/Backend.kt |  13 +-
- .../github/libretube/fork/ServerFallback.kt   | 109 ++++++++++++++++
+ .../github/libretube/fork/ServerFallback.kt   | 114 ++++++++++++++++
  .../libretube/services/OnlinePlayerService.kt | 122 +++++++++++++++++-
  .../libretube/ui/fragments/PlayerFragment.kt  |   6 +-
+ .../libretube/ui/views/DescriptionLayout.kt   |   5 +
  app/src/main/res/values-fr/fork_strings.xml   |   2 +
  app/src/main/res/values/fork_strings.xml      |   2 +
- 6 files changed, 247 insertions(+), 7 deletions(-)
+ 7 files changed, 257 insertions(+), 7 deletions(-)
  create mode 100644 app/src/main/java/com/github/libretube/fork/ServerFallback.kt
 
 diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
@@ -55,10 +56,10 @@ index de6842864..42f50be3f 100644
              // a summary can take two minutes
 diff --git a/app/src/main/java/com/github/libretube/fork/ServerFallback.kt b/app/src/main/java/com/github/libretube/fork/ServerFallback.kt
 new file mode 100644
-index 000000000..9ef5305cb
+index 000000000..a11e804d9
 --- /dev/null
 +++ b/app/src/main/java/com/github/libretube/fork/ServerFallback.kt
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,114 @@
 +package com.github.libretube.fork
 +
 +import androidx.media3.common.MediaItem
@@ -94,7 +95,12 @@ index 000000000..9ef5305cb
 +        thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
 +        category = "",
 +        uploaderVerified = false,
-+        duration = duration_s ?: 0
++        duration = duration_s ?: 0,
++        // negative is "unknown", which the player screen hides rather than showing zeros
++        views = -1,
++        likes = -1,
++        dislikes = -1,
++        uploaderSubscriberCount = -1
 +    )
 +}
 +
@@ -383,6 +389,23 @@ index 1f07595a1..05f991e90 100644
              try {
                  playerController.play()
              } catch (e: Exception) {
+diff --git a/app/src/main/java/com/github/libretube/ui/views/DescriptionLayout.kt b/app/src/main/java/com/github/libretube/ui/views/DescriptionLayout.kt
+index 72aedea0d..0f9cb8405 100644
+--- a/app/src/main/java/com/github/libretube/ui/views/DescriptionLayout.kt
++++ b/app/src/main/java/com/github/libretube/ui/views/DescriptionLayout.kt
+@@ -65,7 +65,12 @@ class DescriptionLayout(
+ 
+         val views = streams.views.formatShort()
+         val date = TextUtils.formatRelativeDate(streams.uploaded ?: -1L)
++        // the server does not know the counts nor the details of a video YouTube refused
++        val isKnown = streams.views >= 0 || streams.uploaded != null
+         binding.run {
++            playerViewsInfo.isVisible = isKnown
++            additionalVideoInfo.isVisible = isKnown
++            textLike.isVisible = streams.likes >= 0
+             playerViewsInfo.text = context.getString(R.string.normal_views, views, TextUtils.SEPARATOR + date)
+ 
+             textLike.text = streams.likes.formatShort()
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
 index 07b37abf7..7af257ca3 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
