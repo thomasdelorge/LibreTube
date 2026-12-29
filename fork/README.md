@@ -52,6 +52,6 @@ Remplacer ensuite les fichiers de `fork/` en gardant leurs noms, puis vérifier 
 ## 🧪 Essayer sur le T490
 
 - Compiler avec le JDK de mise, pas celui du système (sans `javac`) : `JAVA_HOME=~/.local/share/mise/installs/java/temurin-21…`, et `sdk.dir=$HOME/android-sdk` dans `local.properties`.
-- Le compte n'a pas accès à KVM : lancer l'émulateur dans Docker (image `emu-run`), avec `--device /dev/kvm --group-add $(getent group kvm | cut -d: -f3) --network host`.
+- Le compte n'a pas accès à KVM : lancer l'émulateur dans Docker (image `emu-run` ; absente, en construire une sur `debian:trixie-slim` avec `libnss3 libx11-6 libx11-xcb1 libpulse0 libasound2t64 libgl1 libegl1 libdrm2 libgbm1 libxkbfile1 libxkbcommon0 libxcomposite1 libxcursor1 libxdamage1 libxi6 libxtst6 libxrandr2 libdbus-1-3 libsm6 libice6 libfontconfig1`, SDK monté en lecture seule), avec `--device /dev/kvm --group-add $(getent group kvm | cut -d: -f3) --network host`.
 - `adb reverse tcp:8765 tcp:8765` pour joindre un serveur local.
 - L'AVD `Pixel_4a` du T490 vise une image système absente (android-34) : en créer un avec `avdmanager` (image android-35) sous `ANDROID_AVD_HOME`. Après un `docker rm -f` de l'émulateur, supprimer les `*.lock` de l'AVD.
