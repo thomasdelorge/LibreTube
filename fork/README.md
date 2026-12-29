@@ -25,6 +25,7 @@ Ce fork suit [LibreTube](https://github.com/libre-tube/LibreTube) : la dernière
 | `0019` | Emoji sous la vidéo (privé ou public), commentaires à la manière de YouTube ; plus de recommandation à un membre | oui, 1.10.0-rc.7 |
 | `0020` | Corrections de revue : un emoji privé le reste, un renvoi modifié n'est pas perdu | oui |
 | `0021` | Lecture par le serveur quand YouTube refuse le téléphone (informations ou flux) | oui, 1.10.0-rc.9 |
+| `0022` | Photo des membres à côté de leurs messages | oui, 1.10.0-rc.13 (avant : l'initiale) |
 
 Le serveur est un projet à part, `thomasdelorge/libretube-server`. Son README contient la table de compatibilité avec les versions de l'app.
 

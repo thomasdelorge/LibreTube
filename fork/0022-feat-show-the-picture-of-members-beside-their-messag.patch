@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Tue, 29 Dec 2026 03:38:40 +0100
+Subject: [PATCH] feat: show the picture of members beside their messages
+
+---
+ .../java/com/github/libretube/fork/Backend.kt |  3 ++
+ .../com/github/libretube/fork/NotesSheet.kt   | 46 +++++++++++++++----
+ 2 files changed, 41 insertions(+), 8 deletions(-)
+
+diff --git a/app/src/main/java/com/github/libretube/fork/Backend.kt b/app/src/main/java/com/github/libretube/fork/Backend.kt
+index 42f50be3f..8b8436f03 100644
+--- a/app/src/main/java/com/github/libretube/fork/Backend.kt
++++ b/app/src/main/java/com/github/libretube/fork/Backend.kt
+@@ -47,6 +47,7 @@ data class Comment(val id: String, val position_s: Long?, val text: String, val
+  * A comment of the personal server: private, or a post that every member sees. Not a YouTube comment.
+  *
+  * @param author the name of the member, null for a private comment
++ * @param avatar the path of the picture of the member on the server, null without one or before 1.10.0-rc.13
+  */
+ @Serializable
+ data class CommentThread(
+@@ -54,6 +55,7 @@ data class CommentThread(
+     val public: Boolean,
+     val mine: Boolean,
+     val author: String?,
++    val avatar: String? = null,
+     val text: String,
+     val created_at: Long,
+     val position_s: Long?,
+@@ -65,6 +67,7 @@ data class ThreadReply(
+     val id: String,
+     val mine: Boolean,
+     val author: String?,
++    val avatar: String? = null,
+     val text: String,
+     val created_at: Long
+ )
+diff --git a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+index acffc8d56..fa3283280 100644
+--- a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
++++ b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+@@ -25,6 +25,14 @@ import androidx.core.widget.doAfterTextChanged
+ import androidx.fragment.app.activityViewModels
+ import androidx.fragment.app.setFragmentResult
+ import androidx.lifecycle.lifecycleScope
++import coil3.asDrawable
++import coil3.imageLoader
++import coil3.network.NetworkHeaders
++import coil3.network.httpHeaders
++import coil3.request.ImageRequest
++import coil3.request.target
++import coil3.request.transformations
++import coil3.transform.CircleCropTransformation
+ import com.github.libretube.R
+ import com.github.libretube.api.JsonHelper
+ import com.github.libretube.api.obj.StreamItem
+@@ -38,6 +46,7 @@ import com.github.libretube.helpers.NavigationHelper
+ import com.github.libretube.parcelable.PlayerData
+ import com.github.libretube.ui.models.CommonPlayerViewModel
+ import com.github.libretube.ui.sheets.ExpandablePlayerSheet
++import com.github.libretube.util.DataSaverMode
+ import com.google.android.material.R.style.TextAppearance_Material3_BodyLarge
+ import com.google.android.material.R.style.TextAppearance_Material3_BodyMedium
+ import com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
+@@ -332,9 +341,9 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+             val block = newBlock()
+             val root = if (own != null) {
+                 shown += own.id
+-                addOwn(block, own)
++                addOwn(block, own, thread.avatar)
+             } else {
+-                addRow(block, thread.author, thread.mine, true, thread.created_at, thread.text, thread.position_s)
++                addRow(block, thread.author, thread.mine, true, thread.created_at, thread.text, thread.position_s, thread.avatar)
+             }
+             root.reply.isVisible = true
+             root.reply.setOnClickListener { reply(thread) }
+@@ -365,8 +374,8 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+                     marginStart = indent
+                 })
+                 if (isOpen) for ((reply, ownReply) in replies) {
+-                    val row = if (ownReply != null) addOwn(block, ownReply)
+-                    else addRow(block, reply.author, reply.mine, true, reply.created_at, reply.text, null)
++                    val row = if (ownReply != null) addOwn(block, ownReply, reply.avatar)
++                    else addRow(block, reply.author, reply.mine, true, reply.created_at, reply.text, null, reply.avatar)
+                     row.root.setPaddingRelative(indent, row.root.paddingTop, 0, 0)
+                 }
+             }
+@@ -386,7 +395,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+ 
+     private fun newBlock() = LinearLayout(requireContext()).apply { orientation = LinearLayout.VERTICAL }
+ 
+-    /** A comment as YouTube shows them: initial, name and age, text, then what can be done. */
++    /** A comment as YouTube shows them: picture or initial, name and age, text, then what can be done. */
+     private fun addRow(
+         parent: ViewGroup,
+         author: String?,
+@@ -394,7 +403,8 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         public: Boolean,
+         createdAt: Long,
+         text: String,
+-        positionS: Long?
++        positionS: Long?,
++        avatar: String?
+     ): ForkCommentRowBinding {
+         val row = ForkCommentRowBinding.inflate(layoutInflater, parent, true)
+         val name = if (mine) getString(R.string.fork_you) else author.orEmpty()
+@@ -402,6 +412,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         row.avatar.backgroundTintList = ColorStateList.valueOf(
+             MaterialColors.getColor(row.root, com.google.android.material.R.attr.colorSecondaryContainer)
+         )
++        if (avatar != null) showPicture(row.avatar, avatar)
+         val meta = "$name · ${DateUtils.getRelativeTimeSpanString(createdAt)}"
+         row.meta.text = if (public) meta else "$meta · 🔒"
+         if (!public) row.meta.contentDescription = "$meta · ${getString(R.string.fork_private)}"
+@@ -414,8 +425,27 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         return row
+     }
+ 
+-    private fun addOwn(parent: ViewGroup, comment: Comment): ForkCommentRowBinding {
+-        val row = addRow(parent, null, true, false, comment.created_at, comment.text, comment.position_s)
++    /** Over the initial, which stays when the picture does not come. */
++    private fun showPicture(view: TextView, path: String) {
++        // only a path of the personal server: the token goes with the request
++        if (!path.startsWith("api/avatar/") || DataSaverMode.isEnabled(view.context)) return
++        val url = Backend.baseUrl?.resolve(path) ?: return
++        val headers = NetworkHeaders.Builder().set("Authorization", "Bearer ${Backend.token}").build()
++        val request = ImageRequest.Builder(view.context)
++            .data(url.toString())
++            .httpHeaders(headers)
++            .transformations(CircleCropTransformation())
++            .target(onSuccess = { image ->
++                view.backgroundTintList = null
++                view.background = image.asDrawable(view.resources)
++                view.text = ""
++            })
++            .build()
++        view.context.imageLoader.enqueue(request)
++    }
++
++    private fun addOwn(parent: ViewGroup, comment: Comment, avatar: String? = null): ForkCommentRowBinding {
++        val row = addRow(parent, null, true, false, comment.created_at, comment.text, comment.position_s, avatar)
+         row.waiting.isVisible = pendingPaths.any { it.endsWith(comment.path) }
+         row.menu.isVisible = true
+         row.menu.setOnClickListener { showMenu(it, comment) }
+-- 
+2.47.3
+
