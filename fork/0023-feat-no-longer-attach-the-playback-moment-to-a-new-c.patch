@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Tue, 29 Dec 2026 15:32:08 +0100
+Subject: [PATCH] feat: no longer attach the playback moment to a new comment
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../com/github/libretube/fork/NotesSheet.kt   | 39 +++++--------------
+ app/src/main/res/layout/fork_notes_sheet.xml  |  7 ----
+ app/src/main/res/values-fr/fork_strings.xml   |  2 -
+ app/src/main/res/values/fork_strings.xml      |  2 -
+ 4 files changed, 10 insertions(+), 40 deletions(-)
+
+diff --git a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+index fa3283280..60bf51f40 100644
+--- a/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
++++ b/app/src/main/java/com/github/libretube/fork/NotesSheet.kt
+@@ -92,9 +92,6 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     private var pendingPaths = emptyList<String>()
+     private var runningRequests = 0
+ 
+-    // the moment when the user started to write
+-    private var momentS: Long? = null
+-
+     // null while the server can't be reached, or is older than 1.10
+     private var threads: List<CommentThread>? = null
+ 
+@@ -223,16 +220,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     }
+ 
+     private fun setupComposer() {
+-        // a comment written after the end is about the whole video
+-        binding.withMoment.isVisible = host != null
+-        binding.withMoment.isChecked = host?.let {
+-            it.playbackPositionMs / 1000 < (video.duration ?: 0) * 0.95
+-        } ?: false
+-
+-        binding.comment.doAfterTextChanged {
+-            momentS = if (it.isNullOrBlank()) null else momentS ?: host?.playbackPositionMs?.div(1000)
+-            showComposer()
+-        }
++        binding.comment.doAfterTextChanged { showComposer() }
+         readDraft()
+         showComposer()
+ 
+@@ -243,7 +231,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+             }
+             val comment = Comment(
+                 id = UUID.randomUUID().toString(),
+-                position_s = momentS.takeIf { binding.withMoment.isChecked },
++                position_s = null,
+                 text = binding.comment.text.toString().trim(),
+                 created_at = System.currentTimeMillis()
+             )
+@@ -253,8 +241,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+     }
+ 
+     private fun publish() {
+-        val message = message(binding.comment.text.toString().trim(), true, null,
+-            momentS.takeIf { binding.withMoment.isChecked })
++        val message = message(binding.comment.text.toString().trim(), true, null)
+         // the server ignores a second send of an id: an edited text needs a new one
+         if (message.text != postText) {
+             postId = UUID.randomUUID().toString()
+@@ -273,8 +260,8 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         }
+     }
+ 
+-    private fun message(text: String, public: Boolean, parentId: String?, positionS: Long?) =
+-        MessageUpload(video.title, video.uploaderName, video.duration, positionS, text, public, parentId)
++    private fun message(text: String, public: Boolean, parentId: String?) =
++        MessageUpload(video.title, video.uploaderName, video.duration, null, text, public, parentId)
+ 
+     /**
+      * Sent at once, without the queue of the phone: [done] gets the text back if it fails.
+@@ -303,7 +290,7 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+         askText(title, draft, R.string.fork_send) { text ->
+             openThreads += thread.id
+             val sentId = if (draft.isEmpty() || text == draft) id else UUID.randomUUID().toString()
+-            send(sentId, message(text, thread.public, thread.id, null)) { isSent ->
++            send(sentId, message(text, thread.public, thread.id)) { isSent ->
+                 if (!isSent) reply(thread, sentId, text)
+             }
+         }
+@@ -311,8 +298,6 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+ 
+     private fun showComposer() {
+         binding.send.isEnabled = !binding.comment.text.isNullOrBlank()
+-        binding.withMoment.text = momentS?.let { getString(R.string.fork_at, DateUtils.formatElapsedTime(it)) }
+-            ?: getString(R.string.fork_with_moment)
+     }
+ 
+     private fun saveComment(comment: Comment) {
+@@ -611,18 +596,14 @@ class NotesSheet : ExpandablePlayerSheet(R.layout.fork_notes_sheet) {
+      * Text that was not sent is kept until the sheet of this video is opened again.
+      */
+     private fun readDraft() {
+-        val (moment, text) = Backend.prefs.getString(DRAFT + videoId, null)?.split(' ', limit = 2) ?: return
+-        if (moment.isNotEmpty()) binding.withMoment.isVisible = true
+-        binding.withMoment.isChecked = moment.isNotEmpty()
+-        // the text listener keeps this moment
+-        momentS = moment.toLongOrNull()
+-        binding.comment.setText(text)
++        // a draft is stored as "moment text": older versions wrote the moment before the space
++        val draft = Backend.prefs.getString(DRAFT + videoId, null) ?: return
++        binding.comment.setText(draft.substringAfter(' '))
+     }
+ 
+     private fun writeDraft() {
+         val text = binding.comment.text.toString()
+-        val moment = momentS?.takeIf { binding.withMoment.isChecked } ?: ""
+-        Backend.prefs.edit { putString(DRAFT + videoId, "$moment $text".takeIf { text.isNotBlank() }) }
++        Backend.prefs.edit { putString(DRAFT + videoId, " $text".takeIf { text.isNotBlank() }) }
+     }
+ 
+     override fun onStop() {
+diff --git a/app/src/main/res/layout/fork_notes_sheet.xml b/app/src/main/res/layout/fork_notes_sheet.xml
+index 73acd1cd4..2df79719a 100644
+--- a/app/src/main/res/layout/fork_notes_sheet.xml
++++ b/app/src/main/res/layout/fork_notes_sheet.xml
+@@ -175,18 +175,11 @@
+                     android:gravity="center_vertical"
+                     android:orientation="horizontal">
+ 
+-                    <com.google.android.material.chip.Chip
+-                        android:id="@+id/with_moment"
+-                        style="@style/Widget.Material3.Chip.Filter"
+-                        android:layout_width="wrap_content"
+-                        android:layout_height="wrap_content" />
+-
+                     <com.google.android.material.chip.Chip
+                         android:id="@+id/is_public"
+                         style="@style/Widget.Material3.Chip.Filter"
+                         android:layout_width="wrap_content"
+                         android:layout_height="wrap_content"
+-                        android:layout_marginStart="8dp"
+                         android:text="@string/fork_public"
+                         android:visibility="gone" />
+ 
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index 7af257ca3..89804e42a 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -34,8 +34,6 @@
+     <string name="fork_rating_4">Bien</string>
+     <string name="fork_rating_5">Excellent</string>
+     <string name="fork_send">Envoyer</string>
+-    <string name="fork_with_moment">À ce moment</string>
+-    <string name="fork_at">À %1$s</string>
+     <string name="fork_edit">Modifier</string>
+     <string name="fork_delete">Supprimer</string>
+     <string name="fork_delete_comment">Supprimer ce commentaire ?</string>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index 072017f28..98d308e06 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -34,8 +34,6 @@
+     <string name="fork_rating_4">Good</string>
+     <string name="fork_rating_5">Great</string>
+     <string name="fork_send">Send</string>
+-    <string name="fork_with_moment">At this moment</string>
+-    <string name="fork_at">At %1$s</string>
+     <string name="fork_edit">Edit</string>
+     <string name="fork_delete">Delete</string>
+     <string name="fork_delete_comment">Delete this comment?</string>
+-- 
+2.47.3
+

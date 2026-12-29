@@ -26,6 +26,7 @@ Ce fork suit [LibreTube](https://github.com/libre-tube/LibreTube) : la dernière
 | `0020` | Corrections de revue : un emoji privé le reste, un renvoi modifié n'est pas perdu | oui |
 | `0021` | Lecture par le serveur quand YouTube refuse le téléphone (informations ou flux) | oui, 1.10.0-rc.9 |
 | `0022` | Photo des membres à côté de leurs messages | oui, 1.10.0-rc.13 (avant : l'initiale) |
+| `0023` | Un nouveau commentaire ne joint plus le moment de la vidéo ; les moments déjà notés restent affichés | oui |
 
 Le serveur est un projet à part, `thomasdelorge/libretube-server`. Son README contient la table de compatibilité avec les versions de l'app.
 
