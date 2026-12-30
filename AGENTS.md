@@ -5,5 +5,5 @@ Cette branche `custom` n'ajoute à LibreTube que le dossier `fork/` et ce fichie
 | Besoin | Où |
 | --- | --- |
 | Patchs, publication, reprise d'un conflit | [fork/README.md](fork/README.md) |
-| Points à faire | Tickets `home/TODO.md`, label `projet/libretube-server` (skill `todo`) |
+| Points à faire | Tickets `home/TODO.md`, label `projet/libretube-android` (skill `todo`) ; le serveur a le sien, `projet/libretube-server` |
 | Serveur et site | dépôt `thomasdelorge/libretube-server` |
