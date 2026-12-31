@@ -30,6 +30,7 @@ Pour les utilisateurs : [installer, synchroniser, ce qui change](TUTO.md).
 | `0022` | Photo des membres à côté de leurs messages | oui, 1.10.0-rc.13 (avant : l'initiale) |
 | `0023` | Un nouveau commentaire ne joint plus le moment de la vidéo ; les moments déjà notés restent affichés | oui |
 | `0024` | « Se connecter » au serveur avec un code validé sur le site, sans taper de jeton | oui, 1.10.0-rc.10 |
+| `0025` | Les moments écrits dans un commentaire (`3:20`, `1:02:03`) ouvrent la vidéo à cet instant | non |
 
 Le serveur est un projet à part, `thomasdelorge/libretube-server`. Son README contient la table de compatibilité avec les versions de l'app.
 

@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 31 Dec 2026 16:54:41 +0100
+Subject: [PATCH] feat: make the timecodes of comments jump to their moment
+
+home/TODO.md#267
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../ui/adapters/CommentsPagingAdapter.kt      | 30 +++++++++++++++++++
+ .../ui/fragments/CommentsMainFragment.kt      |  1 +
+ .../ui/fragments/CommentsRepliesFragment.kt   |  1 +
+ .../com/github/libretube/util/TextUtils.kt    | 10 +++++++
+ .../com/github/libretube/TextParserTest.kt    |  8 +++++
+ 5 files changed, 50 insertions(+)
+
+diff --git a/app/src/main/java/com/github/libretube/ui/adapters/CommentsPagingAdapter.kt b/app/src/main/java/com/github/libretube/ui/adapters/CommentsPagingAdapter.kt
+index ac6540725..a1eccd2f4 100644
+--- a/app/src/main/java/com/github/libretube/ui/adapters/CommentsPagingAdapter.kt
++++ b/app/src/main/java/com/github/libretube/ui/adapters/CommentsPagingAdapter.kt
+@@ -1,5 +1,8 @@
+ package com.github.libretube.ui.adapters
+ 
++import android.text.SpannableStringBuilder
++import android.text.Spanned
++import android.text.style.ClickableSpan
+ import android.view.LayoutInflater
+ import android.view.View
+ import android.view.ViewGroup
+@@ -25,6 +28,7 @@ import com.github.libretube.util.TextUtils
+ class CommentsPagingAdapter(
+     private val isReplies: Boolean,
+     private val channelAvatar: String?,
++    private val getVideoId: () -> String?,
+     private val handleLink: (url: String) -> Unit,
+     private val saveToClipboard: (Comment) -> Unit,
+     private val navigateToChannel: (Comment) -> Unit,
+@@ -62,6 +66,7 @@ class CommentsPagingAdapter(
+             }
+             commentText.text = comment.commentText?.replace("</a>", "</a> ")
+                 ?.parseAsHtml(tagHandler = HtmlParser(linkHandler))
++                ?.let { linkTimecodes(it) }
+ 
+             ImageHelper.loadImage(comment.thumbnail, commentorImage, true)
+             likesTextView.text = comment.likeCount.formatShort()
+@@ -118,4 +123,29 @@ class CommentsPagingAdapter(
+             }
+         }
+     }
++
++    /**
++     * Make the timecodes written in a comment (3:20, 1:02:03) jump to that moment of the video
++     */
++    private fun linkTimecodes(text: Spanned): CharSequence {
++        val videoId = getVideoId() ?: return text
++        val linked = SpannableStringBuilder(text)
++        for ((range, seconds) in TextUtils.findTimecodes(text.toString())) {
++            // keep the links the comment already has
++            if (text.getSpans(range.first, range.last + 1, ClickableSpan::class.java).isNotEmpty()) continue
++
++            linked.setSpan(
++                object : ClickableSpan() {
++                    override fun onClick(widget: View) {
++                        clickEventConsumedByLinkHandler = true
++                        handleLink("https://www.youtube.com/watch?v=$videoId&t=$seconds")
++                    }
++                },
++                range.first,
++                range.last + 1,
++                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
++            )
++        }
++        return linked
++    }
+ }
+\ No newline at end of file
+diff --git a/app/src/main/java/com/github/libretube/ui/fragments/CommentsMainFragment.kt b/app/src/main/java/com/github/libretube/ui/fragments/CommentsMainFragment.kt
+index ffabf7414..58cc3cc03 100644
+--- a/app/src/main/java/com/github/libretube/ui/fragments/CommentsMainFragment.kt
++++ b/app/src/main/java/com/github/libretube/ui/fragments/CommentsMainFragment.kt
+@@ -56,6 +56,7 @@ class CommentsMainFragment : Fragment(R.layout.fragment_comments) {
+         val commentPagingAdapter = CommentsPagingAdapter(
+             false,
+             requireArguments().getString(IntentData.channelAvatar),
++            getVideoId = { viewModel.videoIdLiveData.value },
+             handleLink = {
+                 setFragmentResult(
+                     CommentsSheet.HANDLE_LINK_REQUEST_KEY,
+diff --git a/app/src/main/java/com/github/libretube/ui/fragments/CommentsRepliesFragment.kt b/app/src/main/java/com/github/libretube/ui/fragments/CommentsRepliesFragment.kt
+index 7a2a0d060..22527e47a 100644
+--- a/app/src/main/java/com/github/libretube/ui/fragments/CommentsRepliesFragment.kt
++++ b/app/src/main/java/com/github/libretube/ui/fragments/CommentsRepliesFragment.kt
+@@ -42,6 +42,7 @@ class CommentsRepliesFragment : Fragment(R.layout.fragment_comments) {
+         val repliesAdapter = CommentsPagingAdapter(
+             true,
+             requireArguments().getString(IntentData.channelAvatar),
++            getVideoId = { requireArguments().getString(IntentData.videoId) },
+             handleLink = {
+                 setFragmentResult(
+                     CommentsSheet.HANDLE_LINK_REQUEST_KEY,
+diff --git a/app/src/main/java/com/github/libretube/util/TextUtils.kt b/app/src/main/java/com/github/libretube/util/TextUtils.kt
+index 15a1f7fdb..1fc53097c 100644
+--- a/app/src/main/java/com/github/libretube/util/TextUtils.kt
++++ b/app/src/main/java/com/github/libretube/util/TextUtils.kt
+@@ -54,6 +54,16 @@ object TextUtils {
+      */
+     fun String.toTimeInSeconds(): Long? = parseTimeString(this)?.toLong()
+ 
++    private val TIMECODE_REGEX = Regex("""\b\d{1,2}:\d{2}(?::\d{2})?\b""")
++
++    /**
++     * Find the timecodes written in a text, such as `3:20` or `1:02:03`.
++     * @return Their range in the text and their time in seconds
++     */
++    fun findTimecodes(text: String): List<Pair<IntRange, Long>> = TIMECODE_REGEX.findAll(text)
++        .mapNotNull { match -> match.value.toTimeInSeconds()?.let { match.range to it } }
++        .toList()
++
+     fun String.parseDurationString(): Float? = parseTimeString(this)
+ 
+     private fun parseTimeString(timeString: String): Float? {
+diff --git a/app/src/test/java/com/github/libretube/TextParserTest.kt b/app/src/test/java/com/github/libretube/TextParserTest.kt
+index 8e7592eed..206493d36 100644
+--- a/app/src/test/java/com/github/libretube/TextParserTest.kt
++++ b/app/src/test/java/com/github/libretube/TextParserTest.kt
+@@ -1,11 +1,19 @@
+ package com.github.libretube
+ 
++import com.github.libretube.util.TextUtils
+ import com.github.libretube.util.TextUtils.parseDurationString
+ import com.github.libretube.util.TextUtils.toTimeInSeconds
+ import org.junit.Assert.assertEquals
+ import org.junit.Test
+ 
+ class TextParserTest {
++    @Test
++    fun testFindTimecodes() {
++        assertEquals(listOf(5..8 to 200L), TextUtils.findTimecodes("voir 3:20 ici"))
++        assertEquals(listOf(2..8 to 3723L, 13..17 to 630L), TextUtils.findTimecodes("à 1:02:03 et 10:30"))
++        assertEquals(emptyList<Pair<IntRange, Long>>(), TextUtils.findTimecodes("12345:67 et 1:0"))
++    }
++
+     @Test
+     fun testTimeParser() {
+         assertEquals(15L * 60 + 20, "15m 20s".toTimeInSeconds())
+-- 
+2.47.3
+
