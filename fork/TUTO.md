@@ -2,7 +2,7 @@
 
 Installer l'app, la connecter à un serveur pour la synchronisation, et voir ce qu'elle ajoute à LibreTube.
 
-**Synchronisation** : Paramètres → Sauvegarde et restauration → Serveur personnel → **Adresse** et **Jeton**.
+**Synchronisation** : Paramètres → Sauvegarde et restauration → Serveur personnel → **Adresse**, puis **Se connecter**.
 
 ## 🚀 Installer
 
@@ -18,14 +18,22 @@ Les mises à jour se font de la même façon : installer le nouvel APK par-dessu
 
 Il faut un [libretube-server](https://github.com/thomasdelorge/libretube-server) et un compte dessus, créé par son propriétaire. Sans serveur, l'app marche quand même.
 
-1. Sur le site du serveur : **Mon compte** → **Créer mon jeton**. Le copier, il n'est affiché qu'une fois.
-2. Dans l'app : Paramètres → **Sauvegarde et restauration** → **Serveur personnel**.
-3. **Adresse** : celle du site. **Jeton** : celui copié.
-4. Toucher **Sauvegarder maintenant**.
+1. Dans l'app : Paramètres → **Sauvegarde et restauration** → **Serveur personnel**.
+2. **Adresse** : celle du site.
+3. Toucher **Se connecter** : l'app affiche un code.
+4. Toucher **Ouvrir le site** : le code est copié. Se connecter au site, coller le code, **Continuer**, puis **Connecter**.
+5. Revenir dans l'app, puis toucher **Sauvegarder maintenant**.
 
-> ⚠️ **Remplacer mon jeton** sur le site coupe l'ancien : saisir le nouveau dans l'app.
+Le code vaut 10 minutes, une seule fois. Le téléphone apparaît sur le site dans **Mon compte** → **Connecter un appareil**, où on peut le retirer.
 
-L'adresse et le jeton ne sont pas dans les sauvegardes : les saisir à nouveau après une réinstallation.
+<details>
+<summary>👀 Avec un jeton à saisir (serveur ancien)</summary>
+
+Sur le site : **Mon compte** → **Créer mon jeton**. Il n'est affiché qu'une fois : le saisir dans **Jeton**. **Remplacer mon jeton** coupe l'ancien.
+
+</details>
+
+L'adresse et le jeton ne sont pas dans les sauvegardes : se connecter à nouveau après une réinstallation.
 
 ### 🔍 Vérifier
 

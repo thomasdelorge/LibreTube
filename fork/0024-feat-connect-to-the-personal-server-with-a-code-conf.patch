@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Thomas Delorge <contact@thomasdelorge.fr>
+Date: Thu, 31 Dec 2026 12:07:07 +0100
+Subject: [PATCH] feat: connect to the personal server with a code confirmed on
+ the site
+
+Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
+---
+ .../github/libretube/fork/BackendSettings.kt  |  17 ++-
+ .../java/com/github/libretube/fork/Pairing.kt | 113 ++++++++++++++++++
+ app/src/main/res/values-fr/fork_strings.xml   |   6 +
+ app/src/main/res/values/fork_strings.xml      |   6 +
+ .../main/res/xml/import_export_settings.xml   |   7 ++
+ .../com/github/libretube/fork/PairingTest.kt  |  39 ++++++
+ 6 files changed, 187 insertions(+), 1 deletion(-)
+ create mode 100644 app/src/main/java/com/github/libretube/fork/Pairing.kt
+ create mode 100644 app/src/test/java/com/github/libretube/fork/PairingTest.kt
+
+diff --git a/app/src/main/java/com/github/libretube/fork/BackendSettings.kt b/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+index 6a00c63a7..f29973b44 100644
+--- a/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
++++ b/app/src/main/java/com/github/libretube/fork/BackendSettings.kt
+@@ -21,6 +21,7 @@ import androidx.preference.SwitchPreferenceCompat
+ import com.github.libretube.R
+ import com.github.libretube.extensions.toastFromMainThread
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+ 
+@@ -32,12 +33,13 @@ fun PreferenceFragmentCompat.setupBackendSettings() {
+     val token = findPreference<EditTextPreference>("fork_backend_token") ?: return
+     val model = findPreference<Preference>("fork_summary_model") ?: return
+     val backupNow = findPreference<Preference>("fork_backup_now") ?: return
+-
++    val connect = findPreference<Preference>("fork_connect") ?: return
+     var pendingCount = 0
+ 
+     fun showStatus() {
+         val error = Backend.prefs.getString(Backend.LAST_ERROR, null)
+         val lastBackup = Backend.prefs.getLong(Backend.LAST_BACKUP, 0)
++        connect.isEnabled = Backend.baseUrl != null
+         backupNow.isEnabled = Backend.isConfigured
+         backupNow.summary = listOfNotNull(
+             if (lastBackup == 0L) getString(R.string.fork_no_backup)
+@@ -66,6 +68,19 @@ fun PreferenceFragmentCompat.setupBackendSettings() {
+ 
+     setupSummaryModel(model)
+ 
++    var pairing: Job? = null
++    connect.setOnPreferenceClickListener {
++        val url = Backend.baseUrl
++        if (url != null && pairing?.isActive != true) {
++            pairing = pairWithServer(url) {
++                token.text = it
++                Backend.prefs.edit { remove(Backend.LAST_ERROR) }
++                setupSummaryModel(model)
++            }
++        }
++        true
++    }
++
+     findPreference<SwitchPreferenceCompat>("fork_ask_review")?.apply {
+         isChecked = Backend.prefs.getBoolean(Backend.ASK_REVIEW, true)
+         setOnPreferenceChangeListener { _, value ->
+diff --git a/app/src/main/java/com/github/libretube/fork/Pairing.kt b/app/src/main/java/com/github/libretube/fork/Pairing.kt
+new file mode 100644
+index 000000000..fad96ea56
+--- /dev/null
++++ b/app/src/main/java/com/github/libretube/fork/Pairing.kt
+@@ -0,0 +1,113 @@
++package com.github.libretube.fork
++
++import android.os.Build
++import androidx.lifecycle.lifecycleScope
++import androidx.preference.PreferenceFragmentCompat
++import com.github.libretube.R
++import com.github.libretube.api.RetrofitInstance
++import com.github.libretube.extensions.toastFromMainThread
++import com.github.libretube.helpers.ClipboardHelper
++import com.github.libretube.helpers.IntentHelper
++import com.google.android.material.dialog.MaterialAlertDialogBuilder
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.withContext
++import kotlinx.serialization.Serializable
++import okhttp3.HttpUrl
++import retrofit2.Response
++import retrofit2.Retrofit
++import retrofit2.create
++import retrofit2.http.Header
++import retrofit2.http.POST
++import retrofit2.http.Query
++import java.io.IOException
++import kotlin.time.Duration.Companion.seconds
++
++/**
++ * @param code shown to the member, who confirms it on the site
++ * @param device_code the secret of this phone, to collect the token
++ */
++@Serializable
++data class PairingCode(val code: String, val device_code: String, val expires_in: Int, val interval: Int)
++
++@Serializable
++data class PairingToken(val token: String? = null)
++
++/** The two routes of the server that need no token. */
++interface PairingApi {
++    @POST("api/pair")
++    suspend fun start(@Query("name") name: String): PairingCode
++
++    @POST("api/pair/token")
++    suspend fun collect(@Header("X-Device-Code") deviceCode: String): Response<PairingToken>
++}
++
++/**
++ * Ask until the code is confirmed. Null once it has expired.
++ */
++suspend fun awaitToken(code: PairingCode, collect: suspend () -> Response<PairingToken>): String? {
++    repeat(code.expires_in / code.interval.coerceAtLeast(1)) {
++        delay(code.interval.seconds)
++        // the network may drop while the member is on the site
++        val answer = try {
++            collect()
++        } catch (e: IOException) {
++            null
++        }
++        if (answer?.code() == 404) return null
++        // 202 while nobody has confirmed; another error may pass too
++        if (answer?.code() == 200) return answer.body()?.token
++    }
++    return null
++}
++
++/**
++ * Show a code to confirm on the site, then hand over the token of this phone.
++ *
++ * shortcut: the dialog is lost if the screen is recreated (theme, font size), and the member asks for a new code.
++ * Move it to a DialogFragment if that happens in real use.
++ */
++fun PreferenceFragmentCompat.pairWithServer(url: HttpUrl, onToken: (String) -> Unit): Job {
++    val context = requireContext()
++
++    return lifecycleScope.launch {
++        try {
++            val api: PairingApi = Retrofit.Builder()
++                .baseUrl(url)
++                .client(RetrofitInstance.httpClient)
++                .addConverterFactory(RetrofitInstance.kotlinxConverterFactory)
++                .build()
++                .create()
++            val code = api.start(Build.MODEL)
++            val dialog = MaterialAlertDialogBuilder(context)
++                .setTitle(R.string.fork_connect)
++                .setMessage(getString(R.string.fork_connect_message, code.code))
++                .setPositiveButton(R.string.fork_connect_open, null)
++                .setNegativeButton(R.string.cancel, null)
++                .show()
++            val waiting = coroutineContext[Job]!!
++            dialog.setOnDismissListener { waiting.cancel() }
++            // set after show(), so that the dialog stays open
++            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
++                ClipboardHelper.save(context, text = code.code, notify = true)
++                IntentHelper.openLinkFromHref(context, childFragmentManager, "${url}appairer", true)
++            }
++            try {
++                // no other dispatcher: the dialog closes as soon as the screen is destroyed
++                val token = awaitToken(code) { api.collect(code.device_code) }
++                if (token != null) onToken(token)
++                context.toastFromMainThread(if (token != null) R.string.fork_connected else R.string.fork_connect_expired)
++            } finally {
++                dialog.setOnDismissListener(null)
++                dialog.dismiss()
++            }
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            context.toastFromMainThread(withContext(Dispatchers.IO) { e.backendMessage(context) })
++        }
++    }
++}
+diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
+index 89804e42a..32bac45fd 100644
+--- a/app/src/main/res/values-fr/fork_strings.xml
++++ b/app/src/main/res/values-fr/fork_strings.xml
+@@ -9,6 +9,12 @@
+     <string name="fork_backend_token">Jeton</string>
+     <string name="fork_token_missing">Non renseigné</string>
+     <string name="fork_token_set">Renseigné</string>
++    <string name="fork_connect">Se connecter</string>
++    <string name="fork_connect_summary">Par un code à valider sur le site, sans taper de jeton</string>
++    <string name="fork_connect_message">Valide ce code sur le site de ton serveur :\n\n%1$s\n\nLe bouton copie le code et ouvre la page. Reviens ensuite ici.</string>
++    <string name="fork_connect_open">Ouvrir le site</string>
++    <string name="fork_connected">Téléphone connecté</string>
++    <string name="fork_connect_expired">Le code a expiré. Demandes-en un nouveau.</string>
+     <string name="fork_backup_now">Sauvegarder maintenant</string>
+     <string name="fork_backup_running">Sauvegarde en cours…</string>
+     <string name="fork_no_backup">Pas encore de sauvegarde. Une fois le serveur réglé, elle part chaque jour.</string>
+diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
+index 98d308e06..8663c23d7 100644
+--- a/app/src/main/res/values/fork_strings.xml
++++ b/app/src/main/res/values/fork_strings.xml
+@@ -9,6 +9,12 @@
+     <string name="fork_backend_token">Token</string>
+     <string name="fork_token_missing">Not set</string>
+     <string name="fork_token_set">Set</string>
++    <string name="fork_connect">Connect</string>
++    <string name="fork_connect_summary">With a code to confirm on the site, without typing a token</string>
++    <string name="fork_connect_message">Confirm this code on the site of your server:\n\n%1$s\n\nThe button copies the code and opens the page. Then come back here.</string>
++    <string name="fork_connect_open">Open the site</string>
++    <string name="fork_connected">Phone connected</string>
++    <string name="fork_connect_expired">The code has expired. Ask for a new one.</string>
+     <string name="fork_backup_now">Back up now</string>
+     <string name="fork_backup_running">Backing up…</string>
+     <string name="fork_no_backup">No backup yet. Once the server is set, a backup is sent every day.</string>
+diff --git a/app/src/main/res/xml/import_export_settings.xml b/app/src/main/res/xml/import_export_settings.xml
+index d24ddf208..5c05bf3bb 100644
+--- a/app/src/main/res/xml/import_export_settings.xml
++++ b/app/src/main/res/xml/import_export_settings.xml
+@@ -62,6 +62,13 @@
+             app:persistent="false"
+             app:title="@string/fork_backend_url" />
+ 
++        <Preference
++            android:icon="@drawable/ic_open"
++            app:key="fork_connect"
++            app:persistent="false"
++            app:title="@string/fork_connect"
++            app:summary="@string/fork_connect_summary" />
++
+         <EditTextPreference
+             android:icon="@drawable/ic_locked"
+             app:key="fork_backend_token"
+diff --git a/app/src/test/java/com/github/libretube/fork/PairingTest.kt b/app/src/test/java/com/github/libretube/fork/PairingTest.kt
+new file mode 100644
+index 000000000..bcb013840
+--- /dev/null
++++ b/app/src/test/java/com/github/libretube/fork/PairingTest.kt
+@@ -0,0 +1,39 @@
++package com.github.libretube.fork
++
++import kotlinx.coroutines.runBlocking
++import okhttp3.ResponseBody.Companion.toResponseBody
++import okhttp3.Protocol
++import okhttp3.Request
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++import retrofit2.Response
++import java.io.IOException
++
++class PairingTest {
++    private val code = PairingCode("BCDF-GHJK", "secret", expires_in = 4, interval = 0)
++
++    private fun answer(status: Int, token: String? = null): Response<PairingToken> {
++        val raw = okhttp3.Response.Builder().code(status).message("").protocol(Protocol.HTTP_1_1)
++            .request(Request.Builder().url("http://localhost/").build()).build()
++        return if (status < 300) Response.success(PairingToken(token), raw)
++        else Response.error("".toResponseBody(), raw)
++    }
++
++    private fun await(vararg answers: () -> Response<PairingToken>): String? {
++        val left = ArrayDeque(answers.toList())
++        return runBlocking { awaitToken(code) { left.removeFirst()() } }
++    }
++
++    @Test
++    fun waitsThroughPendingAndPassingFailures() {
++        val token = await({ answer(202) }, { throw IOException() }, { answer(502) }, { answer(200, "t") })
++        assertEquals("t", token)
++    }
++
++    @Test
++    fun stopsWhenTheCodeHasExpired() {
++        assertNull(await({ answer(404) }))
++        assertNull(await({ answer(202) }, { answer(202) }, { answer(202) }, { answer(202) }))
++    }
++}
+-- 
+2.47.3
+
