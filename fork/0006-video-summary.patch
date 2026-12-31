@@ -292,7 +292,7 @@ index cba1ce3fe..b98dfac00 100644
              </androidx.core.widget.NestedScrollView>
          </LinearLayout>
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index 93ee15b60..795dde7e0 100644
+index c27914a0d..027cafc89 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -18,7 +18,7 @@
@@ -318,7 +318,7 @@ index 93ee15b60..795dde7e0 100644
 +    <string name="fork_summary_model">Modèle de résumé</string>
  </resources>
 diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
-index 2b0894d15..c78dc3d02 100644
+index f0343c2e1..3a9827917 100644
 --- a/app/src/main/res/values/fork_strings.xml
 +++ b/app/src/main/res/values/fork_strings.xml
 @@ -18,7 +18,7 @@

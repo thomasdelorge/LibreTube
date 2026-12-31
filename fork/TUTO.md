@@ -51,7 +51,7 @@ L'icône en haut à droite de l'app donne l'état. La toucher montre le dernier 
 
 | Ajout | Où |
 | --- | --- |
-| Âge maximal des vidéos du flux (30 jours à 1 an) | Paramètres → Général → **Maximum feed age** (extraction de flux local seulement) |
+| Âge maximal des vidéos du flux (30 jours à 1 an) | Paramètres → Général → **Âge maximal du flux** (extraction de flux local seulement) |
 | Marquer une vidéo comme vue | balayer la vidéo vers la gauche dans Abonnements |
 | Historique daté, avec le temps passé | Historique de lecture |
 | Trier par **En cours**, **Vue**, **Masquée** (marquée vue sans lecture) | filtres de l'historique |

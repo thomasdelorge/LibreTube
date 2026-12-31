@@ -493,7 +493,7 @@ index 4106cba70..80de36431 100644
  
      companion object {
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index 9b498494c..94af99ab9 100644
+index 1c1ccb177..3b4b72d13 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -3,4 +3,17 @@
@@ -511,11 +511,11 @@ index 9b498494c..94af99ab9 100644
 +    <string name="fork_no_backup">Pas encore de sauvegarde. Une fois le serveur réglé, elle part chaque jour.</string>
 +    <string name="fork_last_backup">Dernière sauvegarde : %1$s</string>
 +    <string name="fork_last_error">Dernier essai en échec : %1$s</string>
-+    <string name="fork_not_configured">Renseigne l\'adresse et le jeton du serveur dans Réglages, Sauvegarde et restauration.</string>
++    <string name="fork_not_configured">Renseigne l\'adresse et le jeton du serveur dans Paramètres, Sauvegarde et restauration.</string>
 +    <string name="fork_unreachable">Le serveur ne répond pas. Es-tu connecté au réseau de la maison ou au VPN ?</string>
  </resources>
 diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
-index 2e8a265de..ebfff67b2 100644
+index e8d854a29..e8767b49e 100644
 --- a/app/src/main/res/values/fork_strings.xml
 +++ b/app/src/main/res/values/fork_strings.xml
 @@ -3,4 +3,17 @@

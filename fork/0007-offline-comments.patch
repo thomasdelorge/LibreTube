@@ -1376,12 +1376,12 @@ index 835803e7d..85b904ac9 100644
  
                      <com.google.android.material.button.MaterialButton
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index 795dde7e0..743aef876 100644
+index 027cafc89..48018de15 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -16,18 +16,7 @@
      <string name="fork_last_error">Dernier essai en échec : %1$s</string>
-     <string name="fork_not_configured">Renseigne l\'adresse et le jeton du serveur dans Réglages, Sauvegarde et restauration.</string>
+     <string name="fork_not_configured">Renseigne l\'adresse et le jeton du serveur dans Paramètres, Sauvegarde et restauration.</string>
      <string name="fork_unreachable">Le serveur ne répond pas. Es-tu connecté au réseau de la maison ou au VPN ?</string>
 -    <string name="fork_notes">Notes</string>
 -    <string name="fork_review">Avis</string>
@@ -1441,7 +1441,7 @@ index 000000000..4cb1e75ac
 +    <dimen name="fork_text_padding">6dp</dimen>
 +</resources>
 diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
-index c78dc3d02..9903912cd 100644
+index 3a9827917..2d03c79c1 100644
 --- a/app/src/main/res/values/fork_strings.xml
 +++ b/app/src/main/res/values/fork_strings.xml
 @@ -16,18 +16,7 @@

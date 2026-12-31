@@ -389,7 +389,7 @@ index fdb294028..a5a681288 100644
          android:layout_width="match_parent"
          android:layout_height="wrap_content"
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index c22107318..e50246a81 100644
+index 13a50b3a9..a7add7d93 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -75,4 +75,15 @@

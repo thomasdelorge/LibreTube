@@ -174,7 +174,7 @@ index 85b904ac9..8a3a88bbe 100644
                          android:id="@+id/relPlayer_share"
                          style="@style/PlayerActionsButton"
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index 46d347681..e4861f39c 100644
+index 3b13784b3..137c7a060 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -26,7 +26,8 @@

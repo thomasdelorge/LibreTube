@@ -762,12 +762,12 @@ index 12461c9e5..835803e7d 100644
                          android:id="@+id/relPlayer_share"
                          style="@style/PlayerActionsButton"
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index 94af99ab9..93ee15b60 100644
+index 3b4b72d13..c27914a0d 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -16,4 +16,16 @@
      <string name="fork_last_error">Dernier essai en échec : %1$s</string>
-     <string name="fork_not_configured">Renseigne l\'adresse et le jeton du serveur dans Réglages, Sauvegarde et restauration.</string>
+     <string name="fork_not_configured">Renseigne l\'adresse et le jeton du serveur dans Paramètres, Sauvegarde et restauration.</string>
      <string name="fork_unreachable">Le serveur ne répond pas. Es-tu connecté au réseau de la maison ou au VPN ?</string>
 +    <string name="fork_notes">Notes</string>
 +    <string name="fork_review">Avis</string>
@@ -783,7 +783,7 @@ index 94af99ab9..93ee15b60 100644
 +    <string name="fork_notes_not_playing">Lance la vidéo pour ajouter des notes.</string>
  </resources>
 diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
-index ebfff67b2..2b0894d15 100644
+index e8767b49e..f0343c2e1 100644
 --- a/app/src/main/res/values/fork_strings.xml
 +++ b/app/src/main/res/values/fork_strings.xml
 @@ -16,4 +16,16 @@

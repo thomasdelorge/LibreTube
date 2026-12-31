@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Thomas Delorge <contact@thomasdelorge.fr>
 Date: Thu, 24 Dec 2026 15:13:07 +0100
-Subject: [PATCH 09/11] feat(sync): show the sync state in the toolbar
+Subject: [PATCH] feat(sync): show the sync state in the toolbar
 
 Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
 ---
@@ -287,7 +287,7 @@ index 00b2362e2..3514718bf 100644
          android:id="@+id/action_settings"
          android:title="@string/settings"
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index 4ea82b789..20dc756ff 100644
+index 48018de15..925ad35b2 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -51,4 +51,12 @@

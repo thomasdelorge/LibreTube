@@ -239,7 +239,7 @@ index 8a3a88bbe..a07252e14 100644
                  android:id="@+id/comments_toggle"
                  style="@style/PlayerActionsButton"
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index e50246a81..9f2940886 100644
+index a7add7d93..753c03898 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -25,8 +25,7 @@

@@ -138,7 +138,7 @@ index 73acd1cd4..2df79719a 100644
                          android:visibility="gone" />
  
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index 7af257ca3..89804e42a 100644
+index 669d752dd..bacb10a29 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -34,8 +34,6 @@

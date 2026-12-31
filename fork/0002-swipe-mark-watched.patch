@@ -1,10 +1,9 @@
-From 9a6f9dc3e89eebc93275d8ab17111c9a9d28d8bd Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Thomas Delorge <contact@thomasdelorge.fr>
 Date: Thu, 17 Dec 2026 22:58:21 +0100
 Subject: [PATCH] feat(feed): swipe left to mark a video as watched
 
 Swiping a video in the subscriptions feed marks it as watched, like the options sheet action. The item is removed when watched videos are hidden.
-
 ---
  .../ui/fragments/SubscriptionsFragment.kt     | 27 +++++++++++++++++++
  1 file changed, 27 insertions(+)

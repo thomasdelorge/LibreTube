@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Thomas Delorge <contact@thomasdelorge.fr>
 Date: Thu, 24 Dec 2026 15:14:54 +0100
-Subject: [PATCH 10/11] feat(player): prepare the transcript, send the
- description and ask for a review
+Subject: [PATCH] feat(player): prepare the transcript, send the description
+ and ask for a review
 
 Signed-off-by: Thomas Delorge <contact@thomasdelorge.fr>
 ---
@@ -215,7 +215,7 @@ index ab154dbe4..52442061a 100644
      private fun initializeTransitionLayout() {
          baseActivity.setPlayerContainerProgress(0f)
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index 20dc756ff..d2634335e 100644
+index 925ad35b2..82c0bd96e 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -59,4 +59,6 @@

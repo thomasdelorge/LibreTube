@@ -374,7 +374,7 @@ index a3ab86cea..0b5331048 100644
                              android:id="@+id/comments_empty"
                              android:layout_width="match_parent"
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index e4861f39c..c22107318 100644
+index 137c7a060..13a50b3a9 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -68,4 +68,11 @@

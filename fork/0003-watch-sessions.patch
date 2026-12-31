@@ -589,7 +589,7 @@ index 124ab4062..c3e2ef004 100644
  
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
 new file mode 100644
-index 000000000..9b498494c
+index 000000000..1c1ccb177
 --- /dev/null
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -0,0 +1,6 @@
@@ -601,7 +601,7 @@ index 000000000..9b498494c
 +</resources>
 diff --git a/app/src/main/res/values/fork_strings.xml b/app/src/main/res/values/fork_strings.xml
 new file mode 100644
-index 000000000..2e8a265de
+index 000000000..e8d854a29
 --- /dev/null
 +++ b/app/src/main/res/values/fork_strings.xml
 @@ -0,0 +1,6 @@

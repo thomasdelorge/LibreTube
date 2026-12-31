@@ -1,17 +1,17 @@
-From c456f6288532905b5758af8487f4ef34298038d7 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Thomas Delorge <contact@thomasdelorge.fr>
 Date: Thu, 17 Dec 2026 22:24:16 +0100
 Subject: [PATCH] feat(feed): make max feed age configurable in settings
 
 Replace the hardcoded 30 day limit of the local feed with a list preference (30/60/90/180/365 days). Default stays 30 days.
-
 ---
  .../github/libretube/constants/PreferenceKeys.kt |  1 +
  .../github/libretube/repo/LocalFeedRepository.kt |  8 ++++++--
+ app/src/main/res/values-fr/strings.xml           |  7 +++++++
  app/src/main/res/values/array.xml                | 16 ++++++++++++++++
  app/src/main/res/values/strings.xml              |  7 +++++++
  app/src/main/res/xml/general_settings.xml        |  9 +++++++++
- 5 files changed, 39 insertions(+), 2 deletions(-)
+ 6 files changed, 46 insertions(+), 2 deletions(-)
 
 diff --git a/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt b/app/src/main/java/com/github/libretube/constants/PreferenceKeys.kt
 index 63786a7ad..7f7e2700d 100644
@@ -51,6 +51,24 @@ index 170eaf52a..c56063828 100644
      }
  }
 \ No newline at end of file
+diff --git a/app/src/main/res/values-fr/strings.xml b/app/src/main/res/values-fr/strings.xml
+index 75f245a34..f466aa766 100644
+--- a/app/src/main/res/values-fr/strings.xml
++++ b/app/src/main/res/values-fr/strings.xml
+@@ -249,6 +249,13 @@
+     <string name="renamePlaylist">Renommer la playlist</string>
+     <string name="wifi">Wi-Fi</string>
+     <string name="mobile_data">Données mobiles</string>
++    <string name="feed_max_age">Âge maximal du flux</string>
++    <string name="feed_max_age_summary">Les vidéos plus anciennes sont retirées du flux des abonnements. Ne s\'applique qu\'à l\'extraction locale du flux.</string>
++    <string name="feed_max_age_30">30 jours</string>
++    <string name="feed_max_age_60">60 jours</string>
++    <string name="feed_max_age_90">90 jours</string>
++    <string name="feed_max_age_180">180 jours</string>
++    <string name="feed_max_age_365">1 an</string>
+     <string name="skip_segment">Sauter le segment</string>
+     <string name="backup_customInstances">Instances personnalisées</string>
+     <string name="local_subscriptions">Abonnements locaux</string>
 diff --git a/app/src/main/res/values/array.xml b/app/src/main/res/values/array.xml
 index f8deb2b84..ba30ffdbf 100644
 --- a/app/src/main/res/values/array.xml

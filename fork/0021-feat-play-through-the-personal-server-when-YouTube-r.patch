@@ -407,7 +407,7 @@ index 72aedea0d..0f9cb8405 100644
  
              textLike.text = streams.likes.formatShort()
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index 07b37abf7..7af257ca3 100644
+index 3d6c8b931..669d752dd 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -86,4 +86,6 @@

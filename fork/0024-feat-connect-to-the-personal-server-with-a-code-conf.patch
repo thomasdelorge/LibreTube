@@ -183,7 +183,7 @@ index 000000000..fad96ea56
 +    }
 +}
 diff --git a/app/src/main/res/values-fr/fork_strings.xml b/app/src/main/res/values-fr/fork_strings.xml
-index 89804e42a..32bac45fd 100644
+index bacb10a29..bfc5e0f7b 100644
 --- a/app/src/main/res/values-fr/fork_strings.xml
 +++ b/app/src/main/res/values-fr/fork_strings.xml
 @@ -9,6 +9,12 @@
