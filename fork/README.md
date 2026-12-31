@@ -2,6 +2,8 @@
 
 Ce fork suit [LibreTube](https://github.com/libre-tube/LibreTube) : la dernière version officielle, plus les patchs de ce dossier. Rien d'autre n'est modifié dans l'app.
 
+Pour les utilisateurs : [installer, synchroniser, ce qui change](TUTO.md).
+
 | Patch | Ajout | Serveur requis |
 | --- | --- | --- |
 | `0001` | Âge maximal des vidéos du flux | non |
